@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from 'fs';
 import { createServer, type AddressInfo } from 'net';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { settleUnderFakeClock } from './settle-under-fake-clock.js';
 import * as realInfrastructure from '../../src/services/infrastructure/index.js';
 import * as realSupervisor from '../../src/supervisor/index.js';
 import * as realSpawn from '../../src/shared/spawn.js';
@@ -151,6 +152,7 @@ describe('ensureWorkerRunning — occupied port with no owned PID file', () => {
     portOccupied = true;
     healthSequence = [false];
     installFetchMock();
+    await (await importWorkerUtilsFresh()).__resetWorkerFailureCounterForTesting();
   });
 
   afterEach(() => {
@@ -189,7 +191,7 @@ describe('ensureWorkerRunning — occupied port with no owned PID file', () => {
     const workerUtils = await importWorkerUtilsFresh();
     // Every probe below targets the port this test was handed, never a live worker's.
     expect(workerUtils.getWorkerPort()).toBe(Number(process.env.CLAUDE_MEM_WORKER_PORT));
-    const result = await workerUtils.ensureWorkerRunning();
+    const { value: result } = await settleUnderFakeClock(() => workerUtils.ensureWorkerRunning());
 
     expect(result).toBe(true);
   }, 30000);
@@ -198,9 +200,12 @@ describe('ensureWorkerRunning — occupied port with no owned PID file', () => {
     healthSequence = [false];
 
     const workerUtils = await importWorkerUtilsFresh();
-    const result = await workerUtils.ensureWorkerRunning();
+    const { value: result, fakeElapsedMs } = await settleUnderFakeClock(() => workerUtils.ensureWorkerRunning());
 
     expect(result).toBe(false);
+    // It gave up only after the full cold-boot backoff (500+1000+2000+4000+8000 ms).
+    expect(fakeElapsedMs).toBeGreaterThanOrEqual(15_500);
+    expect(spawnCalls).toHaveLength(1);
   }, 30000);
 
   // The log file is not where a user looks when their prompts start getting
@@ -210,7 +215,7 @@ describe('ensureWorkerRunning — occupied port with no owned PID file', () => {
     healthSequence = [false];
 
     const workerUtils = await importWorkerUtilsFresh();
-    expect(await workerUtils.ensureWorkerRunning()).toBe(false);
+    expect((await settleUnderFakeClock(() => workerUtils.ensureWorkerRunning())).value).toBe(false);
 
     // Threshold is 3 consecutive failures before the fail-loud path fires.
     await workerUtils.recordWorkerUnreachable();
@@ -226,5 +231,7 @@ describe('ensureWorkerRunning — occupied port with no owned PID file', () => {
     const notice = await workerUtils.consumeWorkerOutageNotice('session-zombie-port');
     expect(notice).toContain(String(workerUtils.getWorkerPort()));
     expect(notice).toContain('CLAUDE_MEM_WORKER_PORT');
+    // A restart cannot bind a stuck port, so the agent is not told to run one.
+    expect(notice).not.toContain('npx claude-mem restart');
   }, 30000);
 });

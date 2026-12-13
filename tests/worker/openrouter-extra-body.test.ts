@@ -14,7 +14,6 @@ import { OpenRouterObservationProvider } from '../../src/server/generation/provi
 import {
   PROTECTED_EXTRA_BODY_KEYS,
   parseOpenRouterExtraBody,
-  withOpenRouterExtraBody,
 } from '../../src/shared/openrouter-extra-body.js';
 import { logger } from '../../src/utils/logger.js';
 
@@ -332,22 +331,17 @@ describe('server runtime OpenRouter provider', () => {
     expect(bodies[0]?.reasoning).toEqual({ enabled: false });
   });
 
-  it('never sends it to the cmem gateway', async () => {
+  it('never sends the extra body to the cmem gateway', async () => {
     const { bodies, fetchImpl } = capture();
     const provider = new OpenRouterObservationProvider({
       apiKey: 'cm_pro_0123456789abcdef01234567',
       baseUrl: 'https://cmem.ai/api/inference/v1',
       fetchImpl,
-      extraBody: { reasoning: { enabled: false } },
+      extraBody: { reasoning: { effort: 'high' }, provider: { order: ['x'] } },
     });
     await provider.generate(context as never).catch(() => {});
-    expect(bodies[0]?.reasoning).toBeUndefined();
-  });
-});
-
-describe('withOpenRouterExtraBody', () => {
-  it('returns the body untouched without an extra body', () => {
-    const body = { model: 'm' };
-    expect(withOpenRouterExtraBody(body, undefined, OPENROUTER_URL)).toBe(body);
+    expect(bodies[0]?.reasoning).toEqual({ enabled: false });
+    expect(bodies[0]?.provider).toBeUndefined();
+    expect(bodies[0]?.temperature).toBe(0.3);
   });
 });

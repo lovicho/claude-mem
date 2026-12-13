@@ -1,3 +1,5 @@
+import type { RuleSectionInput } from './RuleSection.js';
+
 
 export interface ContextInput {
   session_id?: string;
@@ -22,10 +24,21 @@ export interface ContextInput {
    */
   includePriorMessage?: boolean;
   /**
-   * Characters delivered beside this block (the work-state section), taken off
-   * the 10K delivery limit so the combined output still fits it.
+   * Characters delivered beside this block (hook notices, the TeamBrain brief),
+   * taken off the 10K delivery limit so the combined output still fits it.
    */
   reserveChars?: number;
+  /**
+   * The open work-state lists (WorkStateRenderer), placed in the agent block
+   * under its header and above the timeline, and measured with it.
+   */
+  workStateSection?: string;
+  /**
+   * The person's standing rules (RulesContextRenderer), placed above the work
+   * state and fitted here, where what the rest of the block needs is known.
+   * Absent unless CLAUDE_MEM_RULES_INJECT_MODE is `smart`.
+   */
+  standingRules?: RuleSectionInput;
   /**
    * Render the header time as a placeholder that `fillContextPlaceholders`
    * fills at read time, so the block can be cached (shared/context-cache.ts).
@@ -42,8 +55,6 @@ export interface ContextConfig {
 
   showReadTokens: boolean;
   showWorkTokens: boolean;
-  showSavingsAmount: boolean;
-  showSavingsPercent: boolean;
 
   observationTypes: Set<string>;
   observationConcepts: Set<string>;

@@ -11,7 +11,10 @@
  */
 import { createHash } from 'crypto';
 import type { Database } from 'bun:sqlite';
-import { normalizeTitle, tokenizeWs } from '../dedup/normalize.js';
+import { exactTitleMatch, normalizeTitle, tokenizeWs } from '../dedup/normalize.js';
+import { streamRows } from './stream-rows.js';
+import { asMs, MILLIS_EPOCH_FLOOR } from '../telemetry/common.js';
+import { epochMs } from '../../shared/epoch-ms.js';
 import { buildIdfFn, idf } from '../dedup/idf.js';
 import { classifyPair, type ClassifyThresholds } from '../dedup/nearDuplicate.js';
 import { logger } from '../../utils/logger.js';
@@ -63,17 +66,31 @@ export function computeTitleNormKey(
   return createHash('sha256').update(`${project}\x00${platform}\x00${agentScope}\x00${norm}`).digest('hex').slice(0, 32);
 }
 
-/** O(1) Tier-0 lookup: the existing canonical row for this (project, normalized-title), or null. */
+/** Indexed Tier-0 lookup, with a raw-title check before accepting a lossy normalized key. */
 export function findTier0Canonical(
   db: Database,
   project: string,
-  normKey: string | null
+  normKey: string | null,
+  title: string | null | undefined,
 ): { id: number; occurrence_count: number; created_at_epoch: number } | null {
   if (normKey === null) return null;
-  return (db.prepare(
-    'SELECT id, occurrence_count, created_at_epoch FROM observations ' +
-    'WHERE project = ? AND title_norm_key = ? ORDER BY created_at_epoch ASC, id ASC LIMIT 1'
-  ).get(project, normKey) as { id: number; occurrence_count: number; created_at_epoch: number } | undefined) ?? null;
+  const statement = db.prepare(
+    'SELECT id, title, occurrence_count, created_at_epoch FROM observations ' +
+    'WHERE project = ? AND title_norm_key = ? ' +
+    // A legacy seconds row is about a thousand times smaller than any millisecond row, so a raw
+    // ASC would file a 2025 row as older than a 2023 one and hand every later duplicate to it.
+    // The index narrows to this project and title key first, so ordering the instant costs nothing.
+    `ORDER BY ${asMs('created_at_epoch')} ASC, id ASC`
+  );
+  try {
+    for (const value of streamRows(statement, project, normKey)) {
+      const row = value as { id: number; title: string | null; occurrence_count: number; created_at_epoch: number };
+      if (exactTitleMatch(title, row.title)) {
+        return { id: row.id, occurrence_count: row.occurrence_count, created_at_epoch: row.created_at_epoch };
+      }
+    }
+    return null;
+  } finally { statement.finalize(); }
 }
 
 /** Record one new document: +1 df for each UNIQUE title token, +1 project doc_count. */
@@ -110,12 +127,18 @@ export function getProjectDocCount(db: Database, project: string): number {
 
 /**
  * Build a project-scoped `token -> idf` function plus the corpus size, from token_df.
- * Loads the whole project DF table into a Map ONCE (not a per-token SQLite round-trip),
- * so a scan classifying thousands of pairs does one query, not thousands.
+ * Loads the requested token frequencies in one query, or the whole project
+ * model for a full sweep. Live scans only need tokens in their bounded set
+ * of titles, not every token ever written by the project.
  */
-export function buildProjectIdf(db: Database, project: string): { idfFn: (t: string) => number; docCount: number } {
+export function buildProjectIdf(db: Database, project: string, tokens?: Iterable<string>): { idfFn: (t: string) => number; docCount: number } {
   const docCount = getProjectDocCount(db, project);
-  const dfRows = db.prepare('SELECT token, df FROM token_df WHERE project = ?').all(project) as { token: string; df: number }[];
+  // One JSON binding avoids SQLite's host-parameter limit for long titles or
+  // large MAX_SCAN settings; (project, token) remains an indexed lookup.
+  const dfRows = (tokens === undefined
+    ? db.prepare('SELECT token, df FROM token_df WHERE project = ?').all(project)
+    : db.prepare('SELECT token, df FROM token_df WHERE project = ? AND token IN (SELECT value FROM json_each(?))')
+      .all(project, JSON.stringify([...new Set(tokens)]))) as { token: string; df: number }[];
   const dfMap = new Map<string, number>(dfRows.map(r => [r.token, r.df]));
   return { idfFn: buildIdfFn((token: string) => dfMap.get(token) ?? 0, docCount), docCount };
 }
@@ -142,27 +165,30 @@ export function isFuzzyReady(db: Database, project: string, minDocs: number): bo
  * post-deletion DF drift is reclaimed. Returns the project doc count.
  */
 export function backfillProjectDedup(db: Database, project: string, maxRows: number = Number.POSITIVE_INFINITY): number {
-  const total = (db.prepare('SELECT COUNT(*) c FROM observations WHERE project = ?').get(project) as { c: number }).c;
-  if (total > maxRows) {
-    logger.warn('DEDUP', `Skipping dedup backfill for project ${project}: ${total} rows exceeds cap ${maxRows} (CLAUDE_MEM_DEDUP_MAX_BACKFILL_ROWS)`);
-    return 0;
-  }
-  // NOTE: dedup_meta.deleted_since_rebuild / last_rebuild_doc_count are reset here and are
-  // RESERVED for a future delete-hook-driven auto-rebuild; today the scan always does a full
-  // rebuild, so nothing increments deleted_since_rebuild (no runtime observation-delete path).
-  const rows = db.prepare(
-    'SELECT o.id, o.title, o.agent_id, o.agent_type, s.platform_source FROM observations o ' +
-    'LEFT JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id WHERE o.project = ?'
-  ).all(project) as {
-    id: number;
-    title: string | null;
-    agent_id: string | null;
-    agent_type: string | null;
-    platform_source: string | null;
-  }[];
-  const updKey = db.prepare('UPDATE observations SET title_norm_key = ? WHERE id = ?');
-  const insDf = db.prepare('INSERT INTO token_df (project, token, df) VALUES (?, ?, ?)');
-  const tx = db.transaction(() => {
+  // Reserve the writer before reading the snapshot. A live observer can update
+  // both observations and token_df; a snapshot taken outside this transaction
+  // would overwrite that writer's increments with an older model.
+  return db.transaction(() => {
+    const total = (db.prepare('SELECT COUNT(*) c FROM observations WHERE project = ?').get(project) as { c: number }).c;
+    if (total > maxRows) {
+      logger.warn('DEDUP', `Skipping dedup backfill for project ${project}: ${total} rows exceeds cap ${maxRows} (CLAUDE_MEM_DEDUP_MAX_BACKFILL_ROWS)`);
+      return 0;
+    }
+    // NOTE: dedup_meta.deleted_since_rebuild / last_rebuild_doc_count are reset here and are
+    // RESERVED for a future delete-hook-driven auto-rebuild; today the scan always does a full
+    // rebuild, so nothing increments deleted_since_rebuild (no runtime observation-delete path).
+    const rows = db.prepare(
+      'SELECT o.id, o.title, o.agent_id, o.agent_type, s.platform_source FROM observations o ' +
+      'LEFT JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id WHERE o.project = ?'
+    ).all(project) as {
+      id: number;
+      title: string | null;
+      agent_id: string | null;
+      agent_type: string | null;
+      platform_source: string | null;
+    }[];
+    const updKey = db.prepare('UPDATE observations SET title_norm_key = ? WHERE id = ?');
+    const insDf = db.prepare('INSERT INTO token_df (project, token, df) VALUES (?, ?, ?)');
     const dfMap = new Map<string, number>();
     for (const r of rows) {
       updKey.run(computeTitleNormKey(project, r.platform_source, r.title, isSubagentEvent(r.agent_id, r.agent_type)), r.id);
@@ -174,9 +200,8 @@ export function backfillProjectDedup(db: Database, project: string, maxRows: num
       'INSERT INTO dedup_meta (project, doc_count, last_rebuild_doc_count, deleted_since_rebuild) VALUES (?, ?, ?, 0) ' +
       'ON CONFLICT(project) DO UPDATE SET doc_count = excluded.doc_count, last_rebuild_doc_count = excluded.last_rebuild_doc_count, deleted_since_rebuild = 0'
     ).run(project, rows.length, rows.length);
-  });
-  tx();
-  return rows.length;
+    return rows.length;
+  }).immediate();
 }
 
 /**
@@ -186,12 +211,18 @@ export function backfillProjectDedup(db: Database, project: string, maxRows: num
  * Persists review-only candidates (INSERT OR IGNORE). Returns the count persisted.
  */
 export function sweepProjectCandidates(db: Database, project: string, cfg: DedupRuntimeConfig): number {
+  // Read one extra row to detect an oversized corpus without materializing
+  // it first. Explicitly unbounded callers retain the previous behavior.
+  const cap = Math.trunc(cfg.maxBackfillRows);
+  const rowLimit = Number.isSafeInteger(cap) && cap < Number.MAX_SAFE_INTEGER
+    ? Math.max(0, cap) + 1
+    : -1;
   const rows = db.prepare(
-    'SELECT id, title FROM observations WHERE project = ? AND title IS NOT NULL ORDER BY id ASC'
-  ).all(project) as { id: number; title: string }[];
+    'SELECT id, title FROM observations WHERE project = ? AND title IS NOT NULL ORDER BY id ASC LIMIT ?'
+  ).all(project, rowLimit) as { id: number; title: string }[];
   if (rows.length < 2) return 0;
   if (rows.length > cfg.maxBackfillRows) {
-    logger.warn('DEDUP', `Skipping dedup sweep for project ${project}: ${rows.length} rows exceeds cap ${cfg.maxBackfillRows}`);
+    logger.warn('DEDUP', `Skipping dedup sweep for project ${project}: more than ${cfg.maxBackfillRows} rows`);
     return 0;
   }
   const { idfFn, docCount } = buildProjectIdf(db, project);
@@ -214,25 +245,31 @@ export function sweepProjectCandidates(db: Database, project: string, cfg: Dedup
       list.push(i);
     }
   });
-  const shared = new Map<string, number>(); // "i:j" (i<j) -> shared discriminating-token count
-  for (const ids of postings.values()) {
-    for (let x = 0; x < ids.length; x++) for (let y = x + 1; y < ids.length; y++) {
-      const key = `${ids[x]}:${ids[y]}`;
-      shared.set(key, (shared.get(key) ?? 0) + 1);
-    }
-  }
   const ins = candidateInsert(db);
   const nowIso = new Date().toISOString();
   const nowEpoch = Date.now();
   let count = 0;
-  for (const [key, sh] of shared) {
-    if (sh < cfg.minSharedTokens) continue;
-    const [i, j] = key.split(':').map(Number);
-    const c = classifyPair(rows[i].title, rows[j].title, idfFn, thresholds);
-    if (c.tier === 'candidate') {
-      // Count only rows actually persisted — INSERT OR IGNORE returns changes=0 on a
-      // UNIQUE conflict (already-flagged pair), so re-runs report 0, not a phantom count.
-      count += ins.run(rows[j].id, rows[i].id, project, c.method, c.score, 'pending', nowIso, nowEpoch).changes;
+  // Bound the working pair counts to one title, rather than retaining every
+  // pair in the corpus until classification begins. Posting lists remain
+  // sorted by row index, so only later rows can produce a new pair.
+  const shared = new Map<number, number>();
+  for (let i = 0; i < rows.length; i++) {
+    shared.clear();
+    for (const token of tokensPerRow[i]) {
+      const ids = postings.get(token);
+      if (!ids) continue;
+      for (const j of ids) {
+        if (j > i) shared.set(j, (shared.get(j) ?? 0) + 1);
+      }
+    }
+    for (const [j, sh] of shared) {
+      if (sh < cfg.minSharedTokens) continue;
+      const c = classifyPair(rows[i].title, rows[j].title, idfFn, thresholds);
+      if (c.tier === 'candidate') {
+        // Count only rows actually persisted — INSERT OR IGNORE returns changes=0 on a
+        // UNIQUE conflict (already-flagged pair), so re-runs report 0, not a phantom count.
+        count += ins.run(rows[j].id, rows[i].id, project, c.method, c.score, 'pending', nowIso, nowEpoch).changes;
+      }
     }
   }
   return count;
@@ -250,8 +287,9 @@ export function runDedupScan(db: Database, cfg: DedupRuntimeConfig): { project: 
 
 /**
  * Tier-1 (review-only) near-duplicate scan for a freshly-inserted observation.
- * Compares its title against up to `maxScan` recent same-project titles and
- * persists any 'candidate' verdicts into observation_dedup_candidates
+ * Compares its title against up to `maxScan` recent same-project titles — read
+ * as one bounded window per epoch unit — and persists any 'candidate' verdicts
+ * into observation_dedup_candidates
  * (INSERT OR IGNORE — UNIQUE(observation_id,duplicate_of_id) dedups). NEVER
  * merges. The full-corpus sweep is the offline dedup-scan command. Returns the
  * number of candidates persisted.
@@ -264,16 +302,29 @@ export function recordTier1Candidates(
   cfg: DedupRuntimeConfig
 ): number {
   if (!title) return 0;
-  const { idfFn, docCount } = buildProjectIdf(db, project);
+  // One raw DESC window pushes the newest legacy rows past the limit — a seconds value is about a
+  // thousand times smaller than every millisecond one — so read each unit through its own index
+  // seek and keep the newest `maxScan` of the union.
+  const window = (range: '<' | '>=') => db.prepare(
+    'SELECT id, title, created_at_epoch FROM observations ' +
+    'WHERE project = ? AND id != ? AND title IS NOT NULL ' +
+    `AND created_at_epoch ${range} ${MILLIS_EPOCH_FLOOR} ` +
+    'ORDER BY created_at_epoch DESC, id DESC LIMIT ?'
+  ).all(project, newObsId, cfg.maxScan) as { id: number; title: string; created_at_epoch: number }[];
+  const recent = window('>=');
+  const legacy = window('<');
+  const rows = [...recent, ...legacy]
+    .sort((a, b) => epochMs(b.created_at_epoch) - epochMs(a.created_at_epoch) || b.id - a.id)
+    .slice(0, cfg.maxScan);
+  if (rows.length === 0) return 0;
+  const tokens = new Set(tokenizeWs(title));
+  for (const row of rows) for (const token of tokenizeWs(row.title)) tokens.add(token);
+  const { idfFn, docCount } = buildProjectIdf(db, project, tokens);
   const thresholds: ClassifyThresholds = {
     cosineThreshold: cfg.cosineThreshold,
     vetoThetaIdf: vetoThetaFor(cfg.idfVetoDf, docCount),
     minSharedTokens: cfg.minSharedTokens,
   };
-  const rows = db.prepare(
-    'SELECT id, title FROM observations WHERE project = ? AND id != ? AND title IS NOT NULL ' +
-    'ORDER BY created_at_epoch DESC, id DESC LIMIT ?'
-  ).all(project, newObsId, cfg.maxScan) as { id: number; title: string }[];
   if (rows.length === cfg.maxScan) {
     logger.debug('DEDUP', `Tier-1 scan hit MAX_SCAN=${cfg.maxScan} for project ${project}; older rows covered by dedup-scan`);
   }

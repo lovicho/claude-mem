@@ -41,13 +41,21 @@ export interface ToolExecuteAfterOutput {
   args?: Record<string, unknown>;
 }
 
+export interface ChatMessageInput {
+  // OpenCode passes the host's selected model on the chat.message input. Only
+  // `modelID` is endpoint-ready; `providerID` is the map key for the session's
+  // endpoints, never an inference model name and never concatenated into one.
+  sessionID?: string;
+  model?: { providerID?: string; modelID?: string };
+}
+
 export interface ChatMessageOutput {
   message: {
     id?: string;
     role?: string;
     sessionID?: string;
   };
-  parts: Array<{ type: string; text?: string }>;
+  parts: Array<{ type: string; text?: string; synthetic?: boolean; metadata?: Record<string, unknown> }>;
 }
 
 export interface SessionCompactingInput {
@@ -83,6 +91,7 @@ export function createV1Hooks(ctx: OpenCodePluginContextV1) {
       await core.captureTool({
         tool: input.tool,
         sessionID: input.sessionID,
+        toolUseId: input.callID,
         args: input.args,
         output: output.output || "",
       });
@@ -91,16 +100,35 @@ export function createV1Hooks(ctx: OpenCodePluginContextV1) {
     // Capture each real user prompt with session init, and assistant messages
     // as observations.
     "chat.message": async (
-      _input: Record<string, unknown>,
+      input: ChatMessageInput,
       output: ChatMessageOutput,
     ): Promise<void> => {
       const sessionID = output.message?.sessionID;
       if (!sessionID) return;
 
       if (output.message?.role === "user") {
-        const promptText = textOfParts(output.parts).trim();
+        // OpenCode marks both attachment expansions and user-authored line comments as synthetic.
+        const userParts = output.parts?.filter((part) =>
+          part.synthetic !== true || part.metadata?.opencodeComment !== undefined
+        ) ?? [];
+        const promptText = textOfParts(userParts).trim();
         if (promptText) {
-          await core.captureUserPrompt(sessionID, promptText);
+          // Read the model and provider from this prompt's own hook input; no
+          // cache, no system.transform handler. An absent or unreadable model
+          // must not fail the prompt, so forward it only as a non-empty string
+          // and let core omit the key (the worker's global fallback applies).
+          const modelID = input.model?.modelID;
+          const observerModel =
+            typeof modelID === "string" && modelID.trim() ? modelID : undefined;
+          // The provider id rides beside the model, never concatenated into it:
+          // it selects a map entry in the session's endpoints, not a model name.
+          const providerID = input.model?.providerID;
+          const observerProvider =
+            typeof providerID === "string" && providerID.trim() ? providerID.trim() : undefined;
+          await core.captureUserPrompt(sessionID, promptText, observerModel, observerProvider);
+          core.primeSemanticContext(sessionID, promptText);
+        } else {
+          core.forgetSemanticContext(sessionID);
         }
         return;
       }
@@ -129,6 +157,10 @@ export function createV1Hooks(ctx: OpenCodePluginContextV1) {
     ): Promise<void> => {
       const context = await core.memoryContext(input.sessionID ?? "");
       if (context?.trim()) output.system.push(context);
+      if (input.sessionID) {
+        const semantic = (await core.semanticContext(input.sessionID))?.trim();
+        if (semantic) output.system.push(semantic);
+      }
     },
 
     // Generic bus events. Only `session.idle` and `session.deleted` are real
@@ -160,12 +192,22 @@ export function createV1Hooks(ctx: OpenCodePluginContextV1) {
     tool: {
       claude_mem_search: {
         description:
-          "Search claude-mem memory database for past observations, sessions, and context",
+          "Smart search (default), step 1: get a memory index. Review claude_mem_timeline, then fetch only selected IDs with claude_mem_get_observations.",
         args: {
           query: z.string().describe("Search query for memory observations"),
         },
         execute: async (args: Record<string, unknown>): Promise<string> =>
           core.search(String(args.query || "")),
+      },
+      claude_mem_timeline: {
+        description: "Smart search, step 2: inspect context around an observation ID from claude_mem_search.",
+        args: { anchor: z.number().int().describe("Observation ID from the memory index") },
+        execute: async (args: Record<string, unknown>): Promise<string> => core.timeline(Number(args.anchor)),
+      },
+      claude_mem_get_observations: {
+        description: "Smart search, step 3: fetch only IDs selected after reviewing the index and timeline. At most 100 ids per call; split larger selections.",
+        args: { ids: z.array(z.number().int()).min(1).max(100).describe("Selected observation IDs (at most 100; split larger selections)") },
+        execute: async (args: Record<string, unknown>): Promise<string> => core.getObservations(args.ids as number[]),
       },
     },
   };

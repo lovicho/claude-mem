@@ -1,10 +1,12 @@
 
 import path from 'path';
-import { existsSync, readFileSync } from 'fs';
+import { existsSync } from 'fs';
 import type { Database } from 'bun:sqlite';
 import { logger } from '../../utils/logger.js';
-import { SYSTEM_REMINDER_REGEX } from '../../utils/tag-stripping.js';
+import { stripMemoryTags } from '../../utils/tag-stripping.js';
+import { findLastJsonlEntryBackward } from '../../shared/transcript-parser.js';
 import { CLAUDE_CONFIG_DIR } from '../../shared/paths.js';
+import { normalizePlatformSource } from '../../shared/platform-source.js';
 import { mainAgentRowSql } from '../../shared/subagent-predicate.js';
 import { poolSize, rankByStrength } from '../reinforcement/rank.js';
 import type {
@@ -18,6 +20,9 @@ import type {
   PriorMessages,
 } from './types.js';
 import { SUMMARY_LOOKAHEAD } from './types.js';
+import { CONCEPT_ARRAY_JSON_SQL } from '../sqlite/concept-array-sql.js';
+import { projectReadKeys } from '../sqlite/project-read-keys.js';
+import { asMs, MILLIS_EPOCH_FLOOR } from '../telemetry/common.js';
 
 type DatabaseOwner = { db: Database };
 
@@ -36,25 +41,36 @@ const OBSERVATION_SELECT = `
       o.files_modified,
       o.discovery_tokens,
       o.created_at,
-      o.created_at_epoch,
+      ${asMs('o.created_at_epoch')} AS created_at_epoch,
       o.project
 `;
 
 // Each project key can match on `project` or `merged_into_project`. One
 // `(project IN … OR merged_into_project IN …) ORDER BY … LIMIT n` makes SQLite
 // fetch every matching row and sort them all. Instead take the newest `limit`
-// rows per (column, key) from the v63 (key COLLATE NOCASE, created_at_epoch DESC)
-// indexes, and keep the newest `limit` ids of the union.
+// rows per (column, key, epoch unit) from the v63 indexes, and keep the newest
+// `limit` ids of the union. Separate seconds/milliseconds ranges retain indexed
+// seeks: ordering by a normalization expression inside each key would sort all
+// its history, while ordering only the raw value would discard newer seconds
+// rows before the global LIMIT. Normalize the returned rows for the timeline.
 const PROJECT_KEY_COLUMNS = ['project', 'merged_into_project'] as const;
+const EPOCH_RANGES = [`>= ${MILLIS_EPOCH_FLOOR}`, `< ${MILLIS_EPOCH_FLOOR}`] as const;
 
 // SQLite accepts at most 500 terms in a compound SELECT. Each key contributes
-// one term per project column, so bound batches before applying the global cap.
-const PROJECT_KEYS_PER_QUERY = 250;
+// one term per project column and epoch unit, so bound batches accordingly.
+const PROJECT_KEYS_PER_QUERY = 125;
 
 function newestUniqueRows<T extends { id: number; created_at_epoch: number }>(batches: T[][], limit: number): T[] {
   const rows = new Map<number, T>();
   for (const batch of batches) for (const row of batch) rows.set(row.id, row);
-  return [...rows.values()].sort((a, b) => b.created_at_epoch - a.created_at_epoch).slice(0, limit);
+  return [...rows.values()].sort((a, b) => b.created_at_epoch - a.created_at_epoch || b.id - a.id).slice(0, limit);
+}
+
+function newestIdsSql(queries: string[]): string {
+  return `
+    SELECT id FROM (${queries.map(sql => `SELECT * FROM (${sql})`).join(' UNION ')})
+    ORDER BY created_at_epoch DESC, id DESC
+    LIMIT ?`;
 }
 
 function newestIdsPerProjectKeySql(
@@ -65,13 +81,12 @@ function newestIdsPerProjectKeySql(
   const parts: string[] = [];
   for (const column of PROJECT_KEY_COLUMNS) {
     for (let i = 0; i < projectCount; i++) {
-      parts.push(`SELECT * FROM (${perKeySql(`${alias}.${column} COLLATE NOCASE = ?`)})`);
+      for (const range of EPOCH_RANGES) {
+        parts.push(perKeySql(`${alias}.${column} COLLATE NOCASE = ? AND ${alias}.created_at_epoch ${range}`));
+      }
     }
   }
-  return `
-    SELECT id FROM (${parts.join(' UNION ')})
-    ORDER BY created_at_epoch DESC
-    LIMIT ?`;
+  return newestIdsSql(parts);
 }
 
 export function queryObservationsMulti(
@@ -126,6 +141,9 @@ export function queryObservationsNewest(
   const conceptArray = Array.from(config.observationConcepts);
   const conceptPlaceholders = conceptArray.map(() => '?').join(',');
   const projects = (options.projects ?? []).filter(project => project.trim().length > 0);
+  // Only an omitted project filter requests the house feed. An explicit list
+  // that resolves to no keys must not turn a project context into that feed.
+  if (options.projects !== undefined && projects.length === 0) return [];
   if (projects.length > PROJECT_KEYS_PER_QUERY) {
     const batches: LocalObservation[][] = [];
     for (let offset = 0; offset < projects.length; offset += PROJECT_KEYS_PER_QUERY) {
@@ -146,13 +164,15 @@ export function queryObservationsNewest(
 
   const reinforcementColumn = options.withReinforcementDates ? ',\n      o.reinforcement_dates' : '';
 
+  // Match the keyword reader: legacy concepts can be plain or JSON strings.
+  // Normalize before json_each so malformed JSON cannot fail the whole query.
   const filterSql = `(? IS NULL OR s.platform_source = ?)
       ${agentFilter}
       AND (${manualClause} (
         type IN (${typePlaceholders})
         AND EXISTS (
-          SELECT 1 FROM json_each(o.concepts)
-          WHERE value IN (${conceptPlaceholders})
+          SELECT 1 FROM json_each(${CONCEPT_ARRAY_JSON_SQL})
+          WHERE type = 'text' AND value IN (${conceptPlaceholders})
         )
       ))`;
   const filterParams = [
@@ -162,32 +182,28 @@ export function queryObservationsNewest(
     ...conceptArray,
   ];
 
-  if (projects.length === 0) {
-    const statement = db.db.prepare(`
-      SELECT
-        ${OBSERVATION_SELECT}${reinforcementColumn}
-      FROM observations o
+  // The house feed needs the same bounded windows. Force the global recency
+  // index: without statistics SQLite can prefer the type index and sort every
+  // matching observation (including its potentially large narrative).
+  const winnersSql = projects.length === 0
+    ? newestIdsSql(EPOCH_RANGES.map(range => `
+      SELECT o.id, ${asMs('o.created_at_epoch')} AS created_at_epoch
+      FROM observations o INDEXED BY idx_observations_created
       LEFT JOIN sdk_sessions s ON o.memory_session_id = s.memory_session_id
-      WHERE ${filterSql}
-      ORDER BY o.created_at_epoch DESC
-      LIMIT ?
-    `);
-    try {
-      return statement.all(...filterParams, options.limit) as LocalObservation[];
-    } finally {
-      statement.finalize();
-    }
-  }
-
-  const winnersSql = newestIdsPerProjectKeySql('o', projects.length, keyPredicate => `
-      SELECT o.id, o.created_at_epoch
+      WHERE o.created_at_epoch ${range} AND ${filterSql}
+      ORDER BY o.created_at_epoch DESC, o.id DESC
+      LIMIT ?`))
+    : newestIdsPerProjectKeySql('o', projects.length, keyPredicate => `
+      SELECT o.id, ${asMs('o.created_at_epoch')} AS created_at_epoch
       FROM observations o
       LEFT JOIN sdk_sessions s ON o.memory_session_id = s.memory_session_id
       WHERE ${keyPredicate} AND ${filterSql}
-      ORDER BY o.created_at_epoch DESC
+      ORDER BY o.created_at_epoch DESC, o.id DESC
       LIMIT ?`);
-  const perKeyParams = PROJECT_KEY_COLUMNS.flatMap(() =>
-    projects.flatMap(project => [project, ...filterParams, options.limit]));
+  const candidateParams = projects.length === 0
+    ? EPOCH_RANGES.flatMap(() => [...filterParams, options.limit])
+    : PROJECT_KEY_COLUMNS.flatMap(() =>
+      projects.flatMap(project => EPOCH_RANGES.flatMap(() => [project, ...filterParams, options.limit])));
 
   const statement = db.db.prepare(`
     SELECT
@@ -195,27 +211,35 @@ export function queryObservationsNewest(
     FROM (${winnersSql}) w
     JOIN observations o ON o.id = w.id
     LEFT JOIN sdk_sessions s ON o.memory_session_id = s.memory_session_id
-    ORDER BY o.created_at_epoch DESC
+    ORDER BY ${asMs('o.created_at_epoch')} DESC, o.id DESC
   `);
   try {
-    return statement.all(...perKeyParams, options.limit) as LocalObservation[];
+    return statement.all(...candidateParams, options.limit) as LocalObservation[];
   } finally {
     statement.finalize();
   }
 }
 
-export function countObservationsByProjects(db: DatabaseOwner, projects: string[], platformSource?: string): number {
-  if (projects.length === 0) return 0;
-  const projectPlaceholders = projects.map(() => '?').join(',');
-  const row = db.db.prepare(`
-    SELECT COUNT(*) as count
-    FROM observations o
-    LEFT JOIN sdk_sessions s ON o.memory_session_id = s.memory_session_id
-    WHERE (o.project COLLATE NOCASE IN (${projectPlaceholders})
-       OR o.merged_into_project COLLATE NOCASE IN (${projectPlaceholders}))
-      AND (? IS NULL OR s.platform_source = ?)
-  `).get(...projects, ...projects, platformSource ?? null, platformSource ?? null) as { count: number } | undefined;
-  return row?.count ?? 0;
+/** The welcome hint is for a checkout with neither kind of timeline memory. */
+export function hasContextMemory(db: DatabaseOwner, requestedProjects: string[], platformSource?: string): boolean {
+  const projects = projectReadKeys(db.db, requestedProjects);
+  if (projects.length === 0) return false;
+  // Reuse the same bindings in each branch. An all-projects request may have
+  // many keys, and the first matching row is enough.
+  const projectParams = projects.map((_, index) => `?${index + 1}`).join(',');
+  const sourceParam = `?${projects.length + 1}`;
+  const branches = ['observations', 'session_summaries'].map(table => `
+    SELECT 1 FROM ${table} m
+    LEFT JOIN sdk_sessions s ON m.memory_session_id = s.memory_session_id
+    WHERE (m.project COLLATE NOCASE IN (${projectParams})
+       OR m.merged_into_project COLLATE NOCASE IN (${projectParams}))
+      AND (${sourceParam} IS NULL OR s.platform_source = ${sourceParam})`);
+  const statement = db.db.prepare(`${branches.join(' UNION ALL ')} LIMIT 1`);
+  try {
+    return Boolean(statement.get(...projects, platformSource ?? null));
+  } finally {
+    statement.finalize();
+  }
 }
 
 export function querySummariesMulti(
@@ -236,14 +260,14 @@ export function querySummariesMulti(
   const platformParams = [platformSource ?? null, platformSource ?? null];
 
   const winnersSql = newestIdsPerProjectKeySql('ss', projects.length, keyPredicate => `
-      SELECT ss.id, ss.created_at_epoch
+      SELECT ss.id, ${asMs('ss.created_at_epoch')} AS created_at_epoch
       FROM session_summaries ss
       LEFT JOIN sdk_sessions s ON ss.memory_session_id = s.memory_session_id
       WHERE ${keyPredicate} AND (? IS NULL OR s.platform_source = ?)
-      ORDER BY ss.created_at_epoch DESC
+      ORDER BY ss.created_at_epoch DESC, ss.id DESC
       LIMIT ?`);
   const perKeyParams = PROJECT_KEY_COLUMNS.flatMap(() =>
-    projects.flatMap(project => [project, ...platformParams, limit]));
+    projects.flatMap(project => EPOCH_RANGES.flatMap(() => [project, ...platformParams, limit])));
 
   const statement = db.db.prepare(`
     SELECT
@@ -257,12 +281,12 @@ export function querySummariesMulti(
       ss.next_steps,
       ss.notes,
       ss.created_at,
-      ss.created_at_epoch,
+      ${asMs('ss.created_at_epoch')} AS created_at_epoch,
       ss.project
     FROM (${winnersSql}) w
     JOIN session_summaries ss ON ss.id = w.id
     LEFT JOIN sdk_sessions s ON ss.memory_session_id = s.memory_session_id
-    ORDER BY ss.created_at_epoch DESC
+    ORDER BY ${asMs('ss.created_at_epoch')} DESC, ss.id DESC
   `);
   try {
     return statement.all(...perKeyParams, limit) as LocalSessionSummary[];
@@ -272,7 +296,7 @@ export function querySummariesMulti(
 }
 
 /** Claude Code cuts a longer encoded project directory name to this length and appends a hash. */
-const CLAUDE_PROJECT_DIR_NAME_MAX_LENGTH = 200;
+export const CLAUDE_PROJECT_DIR_NAME_MAX_LENGTH = 200;
 
 /** Claude Code's 32-bit string hash over UTF-16 code units, in base 36: the suffix of a cut name. */
 function claudeProjectDirNameHash(cwd: string): string {
@@ -298,47 +322,25 @@ export function cwdToDashed(cwd: string): string {
   return `${dashed.slice(0, CLAUDE_PROJECT_DIR_NAME_MAX_LENGTH)}-${claudeProjectDirNameHash(cwd)}`;
 }
 
-function parseAssistantTextFromLine(line: string): string | null {
-  if (!/"type"\s*:\s*"assistant"/.test(line)) return null;
-
-  const entry = JSON.parse(line);
-  if (entry.type === 'assistant' && entry.message?.content && Array.isArray(entry.message.content)) {
-    let text = '';
-    for (const block of entry.message.content) {
-      if (block.type === 'text') text += block.text;
-    }
-    text = text.replace(SYSTEM_REMINDER_REGEX, '').trim();
-    if (text) return text;
+function assistantTextFromEntry(entry: any): string | undefined {
+  if (entry?.type !== 'assistant' || !Array.isArray(entry.message?.content)) return undefined;
+  let text = '';
+  for (const block of entry.message.content) {
+    if (block?.type === 'text' && typeof block.text === 'string') text += block.text;
   }
-  return null;
-}
-
-function findLastAssistantMessage(lines: string[]): string {
-  for (let i = lines.length - 1; i >= 0; i--) {
-    try {
-      const result = parseAssistantTextFromLine(lines[i]);
-      if (result) return result;
-    } catch (parseError) {
-      if (parseError instanceof Error) {
-        logger.debug('WORKER', 'Skipping malformed transcript line', { lineIndex: i }, parseError);
-      } else {
-        logger.debug('WORKER', 'Skipping malformed transcript line', { lineIndex: i, error: String(parseError) });
-      }
-      continue;
-    }
-  }
-  return '';
+  // This text bypasses observation storage and comes from the host's raw
+  // transcript, so apply the same privacy boundary as captured messages.
+  text = stripMemoryTags(text).trim();
+  return text || undefined;
 }
 
 export function extractPriorMessages(transcriptPath: string): PriorMessages {
   try {
     if (!existsSync(transcriptPath)) return { assistantMessage: '' };
-    const content = readFileSync(transcriptPath, 'utf-8').trim();
-    if (!content) return { assistantMessage: '' };
-
-    const lines = content.split('\n').filter(line => line.trim());
-    const lastAssistantMessage = findLastAssistantMessage(lines);
-    return { assistantMessage: lastAssistantMessage };
+    // SessionStart needs one reply, not an in-memory copy of a long session.
+    // Reuse the chunked reader while keeping this path's text-only semantics
+    // (no synthetic tool-only reply).
+    return { assistantMessage: findLastJsonlEntryBackward(transcriptPath, assistantTextFromEntry) ?? '' };
   } catch (error) {
     if (error instanceof Error) {
       logger.failure('WORKER', 'Failed to extract prior messages from transcript', { transcriptPath }, error);
@@ -359,16 +361,33 @@ export function getPriorSessionMessages(
     return { assistantMessage: '' };
   }
 
+  // This reader resolves Claude Code's project JSONL layout. Other platforms'
+  // host IDs are a different namespace, even in a mixed-source memory timeline.
   const priorSessionObs = observations.find(obs =>
+    normalizePlatformSource(obs.platform_source) === 'claude' &&
     obs.memory_session_id !== currentSessionId && obs.content_session_id !== currentSessionId);
   if (!priorSessionObs) {
     return { assistantMessage: '' };
   }
 
+  // The session id arrives from host payloads and synced rows and becomes a
+  // path segment below, so refuse anything that can leave its directory.
   const priorSessionId = priorSessionObs.content_session_id ?? priorSessionObs.memory_session_id;
+  if (typeof priorSessionId !== 'string' || !isSafeTranscriptSessionId(priorSessionId)) {
+    return { assistantMessage: '' };
+  }
   const dashedCwd = cwdToDashed(cwd);
   const transcriptPath = path.join(CLAUDE_CONFIG_DIR, 'projects', dashedCwd, `${priorSessionId}.jsonl`);
   return extractPriorMessages(transcriptPath);
+}
+
+function isSafeTranscriptSessionId(value: string): boolean {
+  return value.length > 0
+    && value !== '.'
+    && value !== '..'
+    && !value.includes('/')
+    && !value.includes('\\')
+    && !value.includes('\0');
 }
 
 export function prepareSummariesForTimeline(
@@ -392,9 +411,21 @@ export function buildTimeline(
   observations: Observation[],
   summaries: SummaryTimelineItem[]
 ): TimelineItem[] {
+  // storeObservations() stamps one turn's rows with a single epoch, so the
+  // epoch does not order them. They arrive newest first, or in score order
+  // when reinforcement ranking chose them. SQLite ids count up in stored
+  // order. A server row's id is a UUID and nothing on the row gives its
+  // place in the turn, so those keep the reverse of the order they were read in.
+  const oldestFirst = [...observations].reverse().sort((a, b) =>
+    a.created_at_epoch - b.created_at_epoch
+    || (typeof a.id === 'number' && typeof b.id === 'number' ? a.id - b.id : 0));
   const timeline: TimelineItem[] = [
-    ...observations.map(obs => ({ type: 'observation' as const, data: obs })),
-    ...summaries.map(summary => ({ type: 'summary' as const, data: summary }))
+    ...oldestFirst.map(obs => ({ type: 'observation' as const, data: obs })),
+    // Summaries arrive newest first (created_at_epoch DESC, id DESC). The
+    // oldest one shown keeps its own time, which the next one borrows, so two
+    // can share a display time; oldest first keeps them in stored order and
+    // ends on the newest, whose details the context prints after the timeline.
+    ...[...summaries].reverse().map(summary => ({ type: 'summary' as const, data: summary }))
   ];
 
   timeline.sort((a, b) => {

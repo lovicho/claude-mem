@@ -14,7 +14,9 @@
 import { fetchWithTimeout } from '../../shared/worker-utils.js';
 import { HOOK_TIMEOUTS, getTimeout } from '../../shared/hook-constants.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
-import { stripMemoryTagsFromJsonStrings } from '../../utils/tag-stripping.js';
+import { stripMemoryTags, stripMemoryTagsFromJsonStrings } from '../../utils/tag-stripping.js';
+import { redactJsonStrings } from '../../utils/redaction.js';
+import { retainTextHeadTail } from '../../shared/text-truncation.js';
 
 const DEFAULT_TIMEOUT_MS = getTimeout(HOOK_TIMEOUTS.API_REQUEST);
 
@@ -195,6 +197,10 @@ export interface ServerContextObservationsRequest {
   folderProjects?: string[];
   // Leave out rows generated from subagent events (CLAUDE_MEM_CONTEXT_MAIN_AGENT_ONLY).
   excludeSubagents?: boolean;
+  // Active-mode filters for observations. Empty selects none; summaries keep
+  // their own allowance. Omitted preserves the unfiltered API contract.
+  observationTypes?: string[];
+  observationConcepts?: string[];
 }
 
 export interface ServerContextObservationsResponse {
@@ -205,6 +211,35 @@ export interface ServerContextObservationsResponse {
     [key: string]: unknown;
   }>;
   context: string;
+}
+
+export interface ServerTimelineRequest {
+  projectId: string;
+  anchorId: string;
+  depthBefore?: number;
+  depthAfter?: number;
+}
+export interface ServerSelectedObservationsRequest {
+  projectId: string;
+  ids: string[];
+}
+
+// Per-prompt injection (CLAUDE_MEM_SEMANTIC_INJECT): observations near the
+// prompt in meaning, rendered like the worker's /api/context/semantic.
+export interface ServerSemanticContextRequest {
+  projectId: string;
+  query: string;
+  limit?: number;
+  platformSource?: string | null;
+  folderProjects?: string[];
+  // The Claude Code session id, as on /v1/sessions/start and /v1/events, so
+  // the server can leave out the asking session's own recent observations.
+  contentSessionId?: string | null;
+}
+
+export interface ServerSemanticContextResponse {
+  context: string;
+  count: number;
 }
 
 // Phase 8 — generation job status, scoped by api-key team/project.
@@ -235,10 +270,13 @@ export class ServerClient {
     return this.request<ServerStartSessionResponse>('POST', '/v1/sessions/start', body, options);
   }
 
-  async recordEvent(input: ServerRecordEventRequest): Promise<ServerRecordEventResponse> {
+  async recordEvent(
+    input: ServerRecordEventRequest,
+    options: ServerRequestOptions = {},
+  ): Promise<ServerRecordEventResponse> {
     const body = this.buildEventPayload(input);
     const path = input.generate === false ? '/v1/events?generate=false' : '/v1/events';
-    return this.request<ServerRecordEventResponse>('POST', path, body);
+    return this.request<ServerRecordEventResponse>('POST', path, body, options);
   }
 
   async endSession(input: ServerEndSessionRequest): Promise<ServerEndSessionResponse> {
@@ -278,6 +316,14 @@ export class ServerClient {
     );
   }
 
+  async timelineObservations(input: ServerTimelineRequest): Promise<ServerSearchObservationsResponse> {
+    return this.request<ServerSearchObservationsResponse>('POST', '/v1/timeline', input);
+  }
+
+  async selectedObservations(input: ServerSelectedObservationsRequest): Promise<ServerSearchObservationsResponse> {
+    return this.request<ServerSearchObservationsResponse>('POST', '/v1/observations/batch', input);
+  }
+
   // Phase 8 — MCP `observation_context` and the server-runtime session-start
   // read. With a query this is the same FTS surface as search; without one the
   // route returns the most recent rows. Either way it also returns a pre-joined
@@ -300,7 +346,26 @@ export class ServerClient {
       payload.folderProjects = input.folderProjects;
     }
     if (input.excludeSubagents !== undefined) payload.excludeSubagents = input.excludeSubagents;
+    if (input.observationTypes !== undefined) payload.observationTypes = input.observationTypes;
+    if (input.observationConcepts !== undefined) payload.observationConcepts = input.observationConcepts;
     return this.request<ServerContextObservationsResponse>('POST', '/v1/context', payload, options);
+  }
+
+  async semanticContext(
+    input: ServerSemanticContextRequest,
+    options: ServerRequestOptions = {},
+  ): Promise<ServerSemanticContextResponse> {
+    // The query is the user's prompt; <private> sections never leave the hook.
+    const payload: Record<string, unknown> = { projectId: input.projectId, query: stripMemoryTags(input.query) };
+    if (input.limit !== undefined) payload.limit = input.limit;
+    if (input.platformSource !== undefined) {
+      payload.platformSource = normalizePlatformSourceField(input.platformSource);
+    }
+    if (input.folderProjects && input.folderProjects.length > 0) {
+      payload.folderProjects = input.folderProjects;
+    }
+    if (input.contentSessionId) payload.contentSessionId = input.contentSessionId;
+    return this.request<ServerSemanticContextResponse>('POST', '/v1/context/semantic', payload, options);
   }
 
   // Phase 8 — MCP `observation_generation_status`. Server returns the same
@@ -371,8 +436,9 @@ export class ServerClient {
       ...(input.agentId !== undefined ? { agentId: input.agentId } : {}),
       ...(input.agentType !== undefined ? { agentType: input.agentType } : {}),
       ...(input.platformSource !== undefined ? { platformSource: normalizePlatformSourceField(input.platformSource) } : {}),
-      // The prompt rides in metadata; <private> sections never leave the hook.
-      ...(input.metadata !== undefined ? { metadata: stripMemoryTagsFromJsonStrings(input.metadata) } : {}),
+      // The prompt rides in metadata. Apply the hook's redaction settings
+      // before transport as well as removing explicitly private sections.
+      ...(input.metadata !== undefined ? { metadata: redactJsonStrings(stripMemoryTagsFromJsonStrings(input.metadata)) } : {}),
     };
   }
 
@@ -389,7 +455,7 @@ export class ServerClient {
       // Every server-bound event (tool use, file edit, assistant message, MCP
       // record_event) passes here: <private> sections never leave the hook,
       // the same rule worker ingest applies before storing tool data.
-      ...(input.payload !== undefined ? { payload: stripMemoryTagsFromJsonStrings(input.payload) } : {}),
+      ...(input.payload !== undefined ? { payload: redactJsonStrings(stripMemoryTagsFromJsonStrings(input.payload)) } : {}),
     };
   }
 
@@ -483,5 +549,5 @@ function normalizePlatformSourceField(value: string | null): string | null {
 
 function truncate(text: string, max: number): string {
   if (text.length <= max) return text;
-  return `${text.slice(0, max)}…`;
+  return `${retainTextHeadTail(text, max, 0).head}…`;
 }

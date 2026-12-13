@@ -311,6 +311,35 @@ describe('server REST API v1 routes', () => {
     expect((await queried.json()).context).toContain('Written second.');
   });
 
+  for (const { label, fields, expected } of [
+    { label: 'text after an empty narrative', fields: { narrative: '', text: 'Needle text evidence' }, expected: 'Needle text evidence' },
+    { label: 'text after a whitespace narrative', fields: { narrative: ' \n\t', text: 'Needle text evidence' }, expected: 'Needle text evidence' },
+    { label: 'title after empty prose', fields: { narrative: null, text: '', title: 'Needle title evidence' }, expected: 'Needle title evidence' },
+    { label: 'a subtitle-only memory', fields: { subtitle: 'Needle subtitle evidence' }, expected: 'Needle subtitle evidence' },
+    { label: 'a facts-only memory', fields: { facts: ['', 'Needle fact one', ' \t', 'Needle fact two'] }, expected: 'Needle fact one\nNeedle fact two' },
+    { label: 'a concepts-only memory', fields: { facts: [' '], concepts: ['', 'needle-concept', 'second-concept', ' \n'] }, expected: 'needle-concept, second-concept' },
+    { label: 'the authored narrative before other populated fields', fields: { narrative: '  Needle narrative\n', text: 'Needle text', title: 'Needle title', subtitle: 'Needle subtitle', facts: ['Needle fact'], concepts: ['needle-concept'] }, expected: '  Needle narrative\n' },
+  ]) {
+    it(`renders ${label} in queried and recent context`, async () => {
+      const { project } = await (await post('/v1/projects', { name: 'Context content' })).json();
+      const { project: foreign } = await (await post('/v1/projects', { name: 'Other context' })).json();
+      expect((await post('/v1/memories', {
+        projectId: foreign.id, kind: 'manual', type: 'note', narrative: 'Needle foreign evidence',
+      })).status).toBe(201);
+      const created = await post('/v1/memories', { projectId: project.id, kind: 'manual', type: 'note', ...fields });
+      expect(created.status).toBe(201);
+      const { memory } = await created.json();
+
+      for (const query of [undefined, 'needle']) {
+        const response = await post('/v1/context', { projectId: project.id, query });
+        expect(response.status).toBe(200);
+        const body = await response.json();
+        expect(body.memories.map((item: { id: string }) => item.id)).toEqual([memory.id]);
+        expect(body.context).toBe(expected);
+      }
+    });
+  }
+
   it('persists a full-field memory create with narrative populated and indexed (#2684)', async () => {
     const projectResponse = await post('/v1/projects', { name: 'Write Path Project' });
     expect(projectResponse.status).toBe(201);
@@ -524,6 +553,34 @@ describe('server REST API v1 routes', () => {
     expect(response.status).toBe(400);
     const stored = db.prepare('SELECT project_id FROM memory_items WHERE id = ?').get(memory.id) as { project_id: string };
     expect(stored.project_id).toBe(projectA.id);
+  });
+
+  it('supports anchored Smart context and selected details without crossing projects', async () => {
+    const { project } = await (await post('/v1/projects', { name: 'Smart recall' })).json();
+    const { project: foreign } = await (await post('/v1/projects', { name: 'Other project' })).json();
+    const ids: string[] = [];
+    for (let index = 0; index < 3; index++) {
+      const { memory } = await (await post('/v1/memories', { projectId: project.id, kind: 'manual', type: 'note', title: `recall ${index}` })).json();
+      ids.push(memory.id);
+      db.prepare('UPDATE memory_items SET created_at_epoch = ? WHERE id = ?').run(1000 + index, memory.id);
+    }
+    const { memory: other } = await (await post('/v1/memories', { projectId: foreign.id, kind: 'manual', type: 'note', title: 'foreign recall' })).json();
+    const context = await post('/v1/timeline', { projectId: project.id, anchorId: ids[1], depthBefore: 1, depthAfter: 1 });
+    expect(context.status).toBe(200);
+    expect((await context.json()).observations.map((row: { id: string }) => row.id)).toEqual(ids);
+    const selected = await post('/v1/observations/batch', { projectId: project.id, ids: [ids[2], other.id, 'missing', ids[0], ids[2]] });
+    expect((await selected.json()).observations.map((row: { id: string }) => row.id)).toEqual([ids[2], ids[0]]);
+    expect((await (await post('/v1/timeline', { projectId: project.id, anchorId: other.id })).json()).observations).toEqual([]);
+    expect((await post('/v1/timeline', { projectId: project.id, anchorId: ids[1], depthBefore: -1 })).status).toBe(400);
+    expect((await post('/v1/observations/batch', { projectId: project.id, ids: [] })).status).toBe(400);
+    const key = createServerApiKey(db, { name: 'Smart scoped read', projectId: project.id, scopes: ['memories:read'] });
+    for (const [path, body] of [
+      ['/v1/timeline', { projectId: foreign.id, anchorId: other.id }],
+      ['/v1/observations/batch', { projectId: foreign.id, ids: [other.id] }],
+    ] as const) {
+      const response = await fetch(`http://127.0.0.1:${port}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.rawKey}` }, body: JSON.stringify(body) });
+      expect(response.status).toBe(403);
+    }
   });
 
   async function post(path: string, body: unknown): Promise<Response> {

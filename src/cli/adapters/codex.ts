@@ -7,6 +7,7 @@ type CodexEventName =
   | 'PermissionRequest'
   | 'PostToolUse'
   | 'SessionStart'
+  | 'SubagentStart'
   | 'UserPromptSubmit'
   | 'Stop';
 
@@ -15,6 +16,7 @@ const EVENT_NAMES = new Set<CodexEventName>([
   'PermissionRequest',
   'PostToolUse',
   'SessionStart',
+  'SubagentStart',
   'UserPromptSubmit',
   'Stop',
 ]);
@@ -84,7 +86,7 @@ export const codexAdapter: PlatformAdapter = {
 
     const source = r.source;
     const sessionSource =
-      source === 'startup' || source === 'resume' || source === 'clear'
+      source === 'startup' || source === 'resume' || source === 'clear' || source === 'compact' || source === 'fork'
         ? source
         : undefined;
     const sessionId = stringOrUndefined(r.session_id);

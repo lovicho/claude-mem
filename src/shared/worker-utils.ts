@@ -1,15 +1,19 @@
 import path from "path";
 import { randomUUID } from "crypto";
-import { readFileSync, existsSync, writeFileSync, renameSync, mkdirSync, readdirSync, statSync, unlinkSync } from "fs";
+import { fileURLToPath } from "url";
+import { readFileSync, existsSync, writeFileSync, renameSync, mkdirSync, readdirSync, realpathSync, statSync, unlinkSync } from "fs";
 import { logger } from "../utils/logger.js";
 import { HOOK_TIMEOUTS, defaultSessionInitRequestTimeoutMs, getTimeout, maxSessionInitRequestTimeoutMs } from "./hook-constants.js";
 import { readSseEvents } from "./sse-reader.js";
 import { SettingsDefaultsManager, type SettingsDefaults } from "./SettingsDefaultsManager.js";
+import { InvalidWorkerPortError, parseWorkerPortValue } from "./install-port.js";
 import { MARKETPLACE_ROOT, DATA_DIR, resolveDataDir } from "./paths.js";
 import { loadFromFileOnce } from "./hook-settings.js";
 import { isWorkerAutostartDisabled } from "./worker-autostart.js";
 import { viewerBaseUrl } from "./viewer-url.js";
-import { formatHostForUrl } from "./worker-url.js";
+import { formatHostForUrl, InvalidWorkerUrlError, normalizeWorkerBaseUrl } from "./worker-url.js";
+import { localApiTokenHeadersFor, normalizeLocalApiToken } from "./local-api-token.js";
+import { WorkerRequestTimeoutError } from "./worker-request-timeout-error.js";
 import { readOwnedWorkerPidInfo } from "../supervisor/index.js";
 import { emitDiagnostic } from "./hook-io.js";
 import { captureCliEvent } from "../services/telemetry/cli-telemetry.js";
@@ -29,6 +33,11 @@ import { sanitizeEnv } from "../supervisor/env-sanitizer.js";
 import { killProcessTree } from "./kill-process-tree.js";
 import { writeJsonFileAtomic } from "./atomic-json.js";
 import { findMissingPluginDependencies } from "./plugin-dependency-closure.js";
+import {
+  AUTO_UPDATE_STATE_FILENAME,
+  readAutoUpdateStateFile,
+  readInFlightAttempt,
+} from "../services/auto-update/auto-update-state-file.js";
 
 function readTimeoutEnv(
   envName: string,
@@ -65,7 +74,7 @@ const HOOK_READINESS_TIMEOUT_MS = readTimeoutEnv(
  * much silence means the worker is wedged (alive socket, dead event loop or a
  * stalled init), not slow. Booting time itself is never a reason to recycle.
  */
-const READY_STREAM_IDLE_TIMEOUT_MS = 5000;
+export const READY_STREAM_IDLE_TIMEOUT_MS = 5000;
 
 const API_REQUEST_TIMEOUT_BOUNDS = { min: 500, max: 300000 } as const;
 const SESSION_INIT_REQUEST_TIMEOUT_BOUNDS = {
@@ -153,7 +162,7 @@ export async function fetchWithTimeout(url: string, init: RequestInit = {}, time
     // callers match on (hook-command.ts, server-beta-client.ts) — the
     // DOMException text is runtime-dependent, so normalize it here.
     if (err instanceof DOMException && err.name === 'TimeoutError') {
-      throw new Error(`Request timed out after ${timeoutMs}ms`);
+      throw new WorkerRequestTimeoutError(timeoutMs);
     }
     throw err;
   }
@@ -317,9 +326,19 @@ let cachedHost: string | null = null;
 let cachedSettings: SettingsDefaults | null = null;
 let cachedApiRequestTimeoutMs: number | null = null;
 let cachedSessionInitRequestTimeoutMs: number | null = null;
+let cachedLocalApiToken: string | null = null;
 
 function getWorkerSettingsPath(): string {
   return path.join(SettingsDefaultsManager.get('CLAUDE_MEM_DATA_DIR'), 'settings.json');
+}
+
+/**
+ * The settings.json the worker reads its token and remote-host opt-in from (USER_SETTINGS_PATH),
+ * including a data dir named in ~/.claude-mem/settings.json. Port and host stay on
+ * getWorkerSettingsPath(), where the worker reads them.
+ */
+function getWorkerTokenSettingsPath(): string {
+  return path.join(resolveDataDir(), 'settings.json');
 }
 
 function getWorkerSettings(options: { readOnly?: boolean } = {}): SettingsDefaults {
@@ -351,38 +370,57 @@ function parseBoundedTimeout(
 function readSettingsBackedTimeout(
   settingName: keyof SettingsDefaults,
   defaultValue: number,
-  bounds: { min: number; max: number }
+  bounds: { min: number; max: number },
+  options: { readOnly?: boolean } = {}
 ): number {
+  // A read-only caller must not write the data folder, and the warning below
+  // goes to the log file there, so it gets an invalid value as an error instead.
+  const refuseReadOnly = (source: string) => {
+    if (options.readOnly) {
+      throw new Error(`${settingName} ${source} must be a whole number of milliseconds from ${bounds.min} to ${bounds.max}.`);
+    }
+  };
   const envVal = process.env[settingName];
   if (envVal !== undefined) {
     const parsed = parseBoundedTimeout(envVal, bounds);
     if (parsed !== null) {
       return parsed;
     }
+    refuseReadOnly('in the environment');
     logger.warn('SYSTEM', `Invalid ${settingName}, using default`, {
       value: envVal, min: bounds.min, max: bounds.max
     });
     return defaultValue;
   }
 
-  const settingsValue = getWorkerSettings()[settingName];
+  const settingsValue = getWorkerSettings(options)[settingName];
   const parsed = parseBoundedTimeout(settingsValue, bounds);
   if (parsed !== null) {
     return parsed;
   }
 
+  refuseReadOnly('in settings.json');
   logger.warn('SYSTEM', `Invalid ${settingName} in settings.json, using default`, {
     value: settingsValue, min: bounds.min, max: bounds.max
   });
   return defaultValue;
 }
 
+/** The configured worker port. Throws InvalidWorkerPortError rather than using another port. */
 export function getWorkerPort(options: { readOnly?: boolean } = {}): number {
   if (!options.readOnly && cachedPort !== null) {
     return cachedPort;
   }
 
-  const port = parseInt(getWorkerSettings(options).CLAUDE_MEM_WORKER_PORT, 10);
+  const rawPort = getWorkerSettings(options).CLAUDE_MEM_WORKER_PORT;
+  const port = parseWorkerPortValue(rawPort);
+  if (port === null) {
+    // parseInt would turn "abc" into NaN and "37700abc" into 37700; a fallback
+    // port would move this client away from the worker everyone else reaches.
+    throw new InvalidWorkerPortError(
+      `CLAUDE_MEM_WORKER_PORT must be a whole number from 1 to 65535 (got "${String(rawPort)}")`,
+    );
+  }
   if (!options.readOnly) cachedPort = port;
   return port;
 }
@@ -408,17 +446,24 @@ export function getViewerBaseUrl(port: number | string): string {
   return viewerBaseUrl(port, getWorkerSettings().CLAUDE_MEM_PUBLIC_URL);
 }
 
-export function getWorkerApiRequestTimeoutMs(): number {
-  if (cachedApiRequestTimeoutMs !== null) {
+/**
+ * The deadline for one worker API request (CLAUDE_MEM_API_TIMEOUT_MS). With
+ * `readOnly`, as for the other worker lookups, it seeds no settings.json and runs
+ * no settings migration; an invalid value is then an error, not a logged warning.
+ */
+export function getWorkerApiRequestTimeoutMs(options: { readOnly?: boolean } = {}): number {
+  if (!options.readOnly && cachedApiRequestTimeoutMs !== null) {
     return cachedApiRequestTimeoutMs;
   }
 
-  cachedApiRequestTimeoutMs = readSettingsBackedTimeout(
+  const timeoutMs = readSettingsBackedTimeout(
     'CLAUDE_MEM_API_TIMEOUT_MS',
     getTimeout(HOOK_TIMEOUTS.API_REQUEST),
-    API_REQUEST_TIMEOUT_BOUNDS
+    API_REQUEST_TIMEOUT_BOUNDS,
+    options
   );
-  return cachedApiRequestTimeoutMs;
+  if (!options.readOnly) cachedApiRequestTimeoutMs = timeoutMs;
+  return timeoutMs;
 }
 
 /**
@@ -451,6 +496,7 @@ export function clearPortCache(): void {
   cachedSettings = null;
   cachedApiRequestTimeoutMs = null;
   cachedSessionInitRequestTimeoutMs = null;
+  cachedLocalApiToken = null;
 }
 
 /** Milliseconds left before `deadlineAt`, or null when the caller set no deadline. */
@@ -476,8 +522,64 @@ function boundedByBudget(stepTimeoutMs: number, deadlineAt: number | null): numb
 // plugin bundle can share it; re-exported here for existing callers.
 export { formatHostForUrl } from "./worker-url.js";
 
+/** Where this client reaches the worker. Throws InvalidWorkerUrlError rather than falling back to host and port. */
+export function getWorkerBaseUrl(options: { readOnly?: boolean } = {}): string {
+  return normalizeWorkerBaseUrl(getWorkerSettings(options).CLAUDE_MEM_WORKER_URL)
+    || `http://${formatHostForUrl(getWorkerHost(options))}:${getWorkerPort(options)}`;
+}
+
 export function buildWorkerUrl(apiPath: string): string {
-  return `http://${formatHostForUrl(getWorkerHost())}:${getWorkerPort()}${apiPath}`;
+  return `${getWorkerBaseUrl()}${apiPath.startsWith('/') ? apiPath : `/${apiPath}`}`;
+}
+
+/**
+ * The local API token (#5141) clients send, from settings.json alone, the way the servers read
+ * it: the environment cannot change what clients send. It comes from the worker's own file,
+ * `<data dir>/settings.json` (getWorkerTokenSettingsPath), so a data dir named in
+ * ~/.claude-mem/settings.json authenticates too (#6845). One read per process: the result,
+ * empty when the mode is off, is cached, and nothing more is read until clearPortCache.
+ */
+function clientLocalApiToken(options: { readOnly?: boolean }): string {
+  if (!options.readOnly && cachedLocalApiToken !== null) return cachedLocalApiToken;
+  const token = normalizeLocalApiToken(
+    SettingsDefaultsManager.loadFromFile(getWorkerTokenSettingsPath(), false, { readOnly: true }).CLAUDE_MEM_LOCAL_API_TOKEN,
+  );
+  if (!options.readOnly) cachedLocalApiToken = token;
+  return token;
+}
+
+/**
+ * The local API token (#5141) as request headers, when settings.json has one and the request
+ * goes to this machine's worker at CLAUDE_MEM_WORKER_HOST:CLAUDE_MEM_WORKER_PORT on loopback;
+ * `{}` otherwise. A CLAUDE_MEM_WORKER_URL that names any other address, loopback or not, never
+ * receives the token: it may be an SSH forward to another machine's worker. The one exception
+ * is the remote host the user names in CLAUDE_MEM_LOCAL_API_TOKEN_REMOTE_HOST (#6390), which
+ * must equal CLAUDE_MEM_WORKER_HOST exactly.
+ */
+export function workerAuthHeaders(options: { readOnly?: boolean } = {}): Record<string, string> {
+  const token = clientLocalApiToken(options);
+  if (!token) return {};
+  return localApiTokenHeadersFor({
+    token,
+    workerOrigin: getWorkerBaseUrl(options),
+    localOrigin: `http://${formatHostForUrl(getWorkerHost(options))}:${getWorkerPort(options)}`,
+    configuredHost: getWorkerHost(options),
+    // From the file alone, like the token: an environment variable must not be able to
+    // opt in to a host the person never named in settings.json.
+    remoteTokenHost: SettingsDefaultsManager.loadFromFile(getWorkerTokenSettingsPath(), false, { readOnly: true })
+      .CLAUDE_MEM_LOCAL_API_TOKEN_REMOTE_HOST,
+  });
+}
+
+/** `init` with the worker auth headers added. A header the caller already set wins. */
+export function withWorkerAuth(init: RequestInit = {}, options: { readOnly?: boolean } = {}): RequestInit {
+  const auth = workerAuthHeaders(options);
+  if (Object.keys(auth).length === 0) return init;
+  const headers = new Headers(init.headers);
+  for (const [name, value] of Object.entries(auth)) {
+    if (!headers.has(name)) headers.set(name, value);
+  }
+  return { ...init, headers };
 }
 
 export function workerHttpRequest(
@@ -498,13 +600,14 @@ export function workerHttpRequest(
   const method = options.method ?? 'GET';
 
   const url = buildWorkerUrl(apiPath);
-  const init: RequestInit = { method };
+  const baseInit: RequestInit = { method };
   if (options.headers) {
-    init.headers = options.headers;
+    baseInit.headers = options.headers;
   }
   if (options.body) {
-    init.body = options.body;
+    baseInit.body = options.body;
   }
+  const init = withWorkerAuth(baseInit);
 
   if (options.idleTimeoutMs !== undefined && options.idleTimeoutMs > 0) {
     return fetchWithIdleTimeout(url, init, {
@@ -570,6 +673,17 @@ export function compareVersionsDescending(a: string, b: string): number {
   return a < b ? 1 : a > b ? -1 : 0;
 }
 
+// Only order plain release versions for this guard. The resolver's ordering
+// also ranks development names, but that is not evidence of a downgrade.
+const STABLE_WORKER_VERSION = /^(0|[1-9]\d{0,14})\.(0|[1-9]\d{0,14})\.(0|[1-9]\d{0,14})$/;
+
+function wouldDowngradeWorker(pluginVersion: string, workerVersion: string | null): boolean {
+  return workerVersion !== null &&
+    STABLE_WORKER_VERSION.test(pluginVersion) &&
+    STABLE_WORKER_VERSION.test(workerVersion) &&
+    compareVersionsDescending(workerVersion, pluginVersion) < 0;
+}
+
 export function cacheWorkerScriptCandidates(
   cacheRoot: string = path.join(path.dirname(path.dirname(MARKETPLACE_ROOT)), 'cache', 'thedotmack', 'claude-mem')
 ): WorkerScriptCandidate[] {
@@ -599,7 +713,8 @@ export function cacheWorkerScriptCandidates(
   }
 }
 
-function readPackageVersion(packageJsonPath: string): string | null {
+/** A package.json's version, as the resolver reads it for the marketplace and cwd candidates; null when there is none. */
+export function readPackageVersion(packageJsonPath: string): string | null {
   try {
     const parsed = JSON.parse(readFileSync(packageJsonPath, 'utf-8')) as { version?: unknown };
     return typeof parsed.version === 'string' ? parsed.version : null;
@@ -617,6 +732,8 @@ export interface WorkerScriptSearchRoots {
   cacheRoot: string;
   marketplaceRoot: string;
   cwd: string;
+  /** The file treated as the running code for the cwd trust check; defaults to this module. */
+  runningModuleFile?: string;
 }
 
 function defaultWorkerScriptSearchRoots(): WorkerScriptSearchRoots {
@@ -625,6 +742,50 @@ function defaultWorkerScriptSearchRoots(): WorkerScriptSearchRoots {
     marketplaceRoot: MARKETPLACE_ROOT,
     cwd: process.cwd(),
   };
+}
+
+/**
+ * The file this code is running from. `__filename` exists in the CJS bundles
+ * and under Bun; the npx-cli bundle is ESM, where only import.meta.url does.
+ */
+function runningModuleFile(): string {
+  return typeof __filename !== 'undefined' ? __filename : fileURLToPath(import.meta.url);
+}
+
+/** The checkout's own code directories: the built plugin, the sources, the CLI build. */
+const DEV_CHECKOUT_CODE_DIRS = ['plugin', 'src', 'dist'] as const;
+
+/**
+ * Trust check for the cwd worker-script candidate. A hook runs inside whatever
+ * project the user opened, so "the checkout's own plugin/scripts/worker-service.cjs
+ * plus its package.json version" is only safe when the running code is that
+ * checkout's own: this module must sit under <cwd>/plugin, <cwd>/src or
+ * <cwd>/dist. "Anywhere under cwd" is not enough — claude-mem installed in a
+ * project's node_modules would then trust the surrounding project, which can
+ * ship its own worker-service.cjs with a version like 99.0.0.
+ */
+function isTrustedWorkerScriptCwd(cwd: string, moduleFile: string = runningModuleFile()): boolean {
+  let moduleDir: string;
+  let resolvedCwd: string;
+  try {
+    moduleDir = path.dirname(realpathSync(moduleFile));
+    resolvedCwd = realpathSync(cwd);
+  } catch (error: unknown) {
+    logger.debug('SYSTEM', 'Ignoring the cwd worker script: could not resolve the running module or cwd', {
+      cwd, moduleFile, code: (error as NodeJS.ErrnoException).code,
+    });
+    return false;
+  }
+  const trusted = DEV_CHECKOUT_CODE_DIRS.some((codeDir) => {
+    const rel = path.relative(path.join(resolvedCwd, codeDir), moduleDir);
+    return !rel.startsWith('..') && !path.isAbsolute(rel);
+  });
+  if (!trusted) {
+    logger.debug('SYSTEM', 'Ignoring the cwd worker script: the running module is not this checkout\'s own code', {
+      cwd: resolvedCwd, moduleDir,
+    });
+  }
+  return trusted;
 }
 
 /**
@@ -659,10 +820,16 @@ export function resolveWorkerScript(
       scriptPath: candidateWorkerScriptPath(path.join(roots.marketplaceRoot, 'plugin')),
       version: readPackageVersion(path.join(roots.marketplaceRoot, 'package.json')),
     },
-    {
-      scriptPath: path.join(roots.cwd, 'plugin', 'scripts', 'worker-service.cjs'),
-      version: readPackageVersion(path.join(roots.cwd, 'package.json')),
-    },
+    // Untrusted-cwd guard: only when this module lives under the cwd root (the
+    // claude-mem repo is the project being worked on) may its versioned script
+    // compete. Otherwise an arbitrary checkout's plugin/scripts/worker-service.cjs
+    // could outrank the installed worker and execute under hook privileges.
+    ...(isTrustedWorkerScriptCwd(roots.cwd, roots.runningModuleFile)
+      ? [{
+          scriptPath: path.join(roots.cwd, 'plugin', 'scripts', 'worker-service.cjs'),
+          version: readPackageVersion(path.join(roots.cwd, 'package.json')),
+        }]
+      : []),
   ];
 
   return selectWorkerScript(candidates);
@@ -671,6 +838,28 @@ export function resolveWorkerScript(
 /** The plugin root a worker script belongs to: `<root>/scripts/worker-service.cjs`. */
 export function pluginRootOfWorkerScript(scriptPath: string): string {
   return path.dirname(path.dirname(scriptPath));
+}
+
+function comparablePath(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return path.resolve(p);
+  }
+}
+
+/**
+ * True when a running worker's script path belongs to a different plugin
+ * root than the resolved one — the leftover-alias case of #6228, where the
+ * worker runs out of the marketplace clone while installs resolve to the
+ * cache. Realpaths are compared when they exist, so a root reached through
+ * a symlink does not warn about itself. An empty path is no answer: the
+ * server runtime reports `workerPath: ''`, and resolving '' compares the
+ * current directory, which would warn about nothing.
+ */
+export function isWorkerScriptOutsideRoot(scriptPath: string, resolvedRoot: string): boolean {
+  if (!scriptPath) return false;
+  return comparablePath(pluginRootOfWorkerScript(scriptPath)) !== comparablePath(resolvedRoot);
 }
 
 function hasCompleteDependencyClosure(candidate: WorkerScriptCandidate): boolean {
@@ -786,11 +975,12 @@ function isAbsoluteCapTimeoutError(error: unknown): boolean {
 async function readWorkerReadyStream(budgetMs: number): Promise<ReadyStreamRead> {
   let stream: Awaited<ReturnType<typeof fetchStreamWithIdleTimeout>>;
   try {
-    stream = await fetchStreamWithIdleTimeout(buildWorkerUrl('/api/ready'), { method: 'GET' }, {
+    stream = await fetchStreamWithIdleTimeout(buildWorkerUrl('/api/ready'), withWorkerAuth({ method: 'GET' }), {
       idleTimeoutMs: READY_STREAM_IDLE_TIMEOUT_MS,
       absoluteCapMs: Math.max(1, budgetMs),
     });
   } catch (error: unknown) {
+    if (error instanceof InvalidWorkerUrlError || error instanceof InvalidWorkerPortError) throw error;
     if (isIdleTimeoutError(error)) return { outcome: 'unresponsive', detail: 'no response headers within the idle window' };
     if (isAbsoluteCapTimeoutError(error)) return { outcome: 'still_booting', detail: 'budget spent before response headers' };
     logger.debug('SYSTEM', 'Worker /api/ready connection failed', {
@@ -1158,6 +1348,7 @@ async function isWorkerPortAlive(deadline: number = Number.POSITIVE_INFINITY): P
   try {
     healthy = await isWorkerHealthy(Math.min(HEALTH_CHECK_TIMEOUT_MS, remainingMs));
   } catch (error: unknown) {
+    if (error instanceof InvalidWorkerUrlError || error instanceof InvalidWorkerPortError) throw error;
     logger.debug('SYSTEM', 'Worker health check threw', {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -1286,11 +1477,8 @@ export async function ensureWorkerRunning(timeoutMs?: number): Promise<boolean> 
 
   if (outOfBudget('health probe')) return false;
   if (await isWorkerPortAlive(preSpawnDeadline)) {
-    // A worker is already alive. If it is a DIFFERENT version than the one
-    // this resolution would spawn (e.g. the user upgraded but the previous
-    // worker is still squatting the port), recycle it so the resolved
-    // version takes over — otherwise the stale worker keeps serving
-    // indefinitely.
+    // After an upgrade, recycle a stale worker so the resolved version takes
+    // over. A stale install path must not downgrade a newer worker.
     if (outOfBudget('version probe')) return false;
     const { matches, pluginVersion, workerVersion } = await checkVersionMatch(
       getWorkerPort(),
@@ -1351,6 +1539,13 @@ export async function ensureWorkerRunning(timeoutMs?: number): Promise<boolean> 
         if (outOfBudget('readiness wait')) return false;
         return (await waitForWorkerReadiness(boundedByBudget(HOOK_READINESS_TIMEOUT_MS, deadlineAt))).outcome === 'ready';
       }
+      if (wouldDowngradeWorker(pluginVersion, workerVersion)) {
+        // The newer worker may already have migrated the database. Do not
+        // kill it or spawn an older bundle even if it is still initializing.
+        logger.debug('SYSTEM', 'Skipping automatic worker downgrade', { pluginVersion, workerVersion });
+        if (outOfBudget('readiness wait')) return false;
+        return (await waitForWorkerReadiness(boundedByBudget(HOOK_READINESS_TIMEOUT_MS, deadlineAt))).outcome === 'ready';
+      }
       // The version-mismatch recycle keeps its own guard: an unchanged bundle
       // that still reports a stale version must not be recycled again. The
       // wedged-worker branch above deliberately has no such guard — its bundle
@@ -1407,7 +1602,7 @@ export async function ensureWorkerRunning(timeoutMs?: number): Promise<boolean> 
       // A stale worker we just killed already proved its port closed
       // (waitForWorkerPortReleased); every other spawn must first prove the port
       // free (#3171).
-      if (!recycledStaleWorker && !(await preSpawnPortIsFree(preSpawnDeadline, deadlineAt))) return false;
+      if (!recycledStaleWorker && !(await preSpawnPortIsFree(preSpawnDeadline, deadlineAt, scriptPath))) return false;
       const runtimePath = resolveWorkerRuntimePath();
       if (!runtimePath) {
         logger.warn('SYSTEM', 'Cannot lazy-spawn worker: Bun runtime not found (PATH, BUN / BUN_PATH / BUN_INSTALL, or ~/.bun/bin)');
@@ -1420,16 +1615,14 @@ export async function ensureWorkerRunning(timeoutMs?: number): Promise<boolean> 
       logger.info('SYSTEM', 'Worker not running — lazy-spawning', { runtimePath, scriptPath });
 
       try {
-        // Windows: Start-Process -WindowStyle Hidden (never Node detached —
-        // detached allocates its own console on win32, #3521). POSIX: setsid /
-        // detached. Either way the daemon's cwd is claude-mem's data dir, not
-        // the user's project that this hook inherited: a daemon holds its cwd
-        // open for its whole life, and on Windows that locks the folder against
-        // rename or move long after the session ends (#3706). The helper also
-        // listens for the async spawn 'error' (a dangling runtime shim), which
-        // would otherwise escape as an uncaught exception (#4039).
-        // A budgeted hook caps the Windows launch (a synchronous PowerShell
-        // Start-Process) at what is left of its deadline.
+        // One detached spawnHidden launch on every platform, so the daemon's
+        // cwd is claude-mem's data dir, not the user's project that this hook
+        // inherited: a daemon holds its cwd open for its whole life, and on
+        // Windows that locks the folder against rename or move long after the
+        // session ends (#3706). The helper also listens for the async spawn
+        // 'error' (a dangling runtime shim), which would otherwise escape as
+        // an uncaught exception (#4039). No PowerShell on Windows: the encoded
+        // Start-Process command line is a behavioural-AV fingerprint (#5240).
         const spawned = spawnDetachedWorkerDaemon(
           runtimePath,
           scriptPath,
@@ -1438,7 +1631,6 @@ export async function ensureWorkerRunning(timeoutMs?: number): Promise<boolean> 
             CLAUDE_MEM_WORKER_PORT: String(getWorkerPort()),
           }),
           process.platform,
-          remainingBudgetMs(deadlineAt) ?? undefined,
         );
         if (spawned === undefined) {
           return false;
@@ -1546,7 +1738,11 @@ let unbindablePortDiagnosis: number | null = null;
  * - indeterminate (the bind neither succeeded nor hit EADDRINUSE in time) →
  *   no spawn: never start another worker onto a port in an unknown state.
  */
-async function preSpawnPortIsFree(deadline: number, hookDeadlineAt: number | null): Promise<boolean> {
+async function preSpawnPortIsFree(
+  deadline: number,
+  hookDeadlineAt: number | null,
+  scriptPath: string | null,
+): Promise<boolean> {
   const port = getWorkerPort();
   const remainingMs = deadline - Date.now();
   if (remainingMs <= 0) return false;
@@ -1577,6 +1773,9 @@ async function preSpawnPortIsFree(deadline: number, hookDeadlineAt: number | nul
     logger.info('SYSTEM', 'Reclaimed the worker port before lazy-spawn', { port, killedPids: reclaim.killedPids });
     return true;
   }
+  if (reclaim.reason === 'out-of-budget' && hookDeadlineAt !== null) {
+    handOffReclaimToDaemon(port, scriptPath);
+  }
   if (readOwnedWorkerPidInfo() === null) {
     orphanedPortDiagnosis = port;
   }
@@ -1586,6 +1785,151 @@ async function preSpawnPortIsFree(deadline: number, hookDeadlineAt: number | nul
     ...(orphanedPortDiagnosis === port ? { fix: ORPHANED_PORT_REMEDIATION } : {}),
   });
   return false;
+}
+
+/**
+ * Minimum spacing between two reclaim handoffs. A daemon that declines (the
+ * worker answered, or is still booting) exits fast, and without this every
+ * hook event of a long silence would launch another one.
+ */
+const RECLAIM_HANDOFF_MIN_SPACING_MS = 30_000;
+
+/**
+ * Upper bound on one handoff while its daemon is alive (or its pid is unknown:
+ * a launch that never yielded a pid). The unbudgeted reclaim's slowest path is
+ * on Windows: a health wait, two health probes (4 s), the listener read (up to
+ * 15 s), the process-table read for the identity check (up to 30 s), the
+ * tree-kill (5.5 s) and a second listener read (15 s), about 75 s. A daemon
+ * that wins the port becomes the worker and stays alive, so the bound also
+ * keeps a later wedge of that worker from being blocked forever by its own
+ * handoff.
+ */
+const RECLAIM_HANDOFF_MAX_IN_FLIGHT_MS = 120_000;
+
+interface ReclaimHandoffMarker {
+  /** The detached daemon's pid, or null before the launch returns or when the launch gives none. */
+  daemonPid: number | null;
+}
+
+function reclaimHandoffMarkerPath(): string {
+  return path.join(resolveDataDir(), 'reclaim-handoff.json');
+}
+
+function writeReclaimHandoffMarker(port: number, daemonPid: number | null): void {
+  // Atomic: a write that fails partway (a full disk) must never leave a
+  // truncated marker in place of a good one.
+  writeJsonFileAtomic(reclaimHandoffMarkerPath(), { hookPid: process.pid, daemonPid, port, at: new Date().toISOString() });
+}
+
+function clearReclaimHandoffMarker(): void {
+  try {
+    unlinkSync(reclaimHandoffMarkerPath());
+  } catch {
+    // Already gone.
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error: unknown) {
+    return (error as NodeJS.ErrnoException)?.code === 'EPERM';
+  }
+}
+
+/**
+ * A handoff is in flight inside the minimum spacing, and after it, up to the
+ * upper bound, while its daemon is alive or its pid is unknown. Age comes from
+ * the marker's mtime, never from a clock value in its content.
+ */
+function reclaimHandoffInFlight(): boolean {
+  const markerPath = reclaimHandoffMarkerPath();
+  let ageMs: number;
+  try {
+    ageMs = Date.now() - statSync(markerPath).mtimeMs;
+  } catch {
+    return false;
+  }
+  // Contents that cannot be read (however that happened) are judged by age
+  // alone, like a marker with no pid.
+  let marker: ReclaimHandoffMarker = { daemonPid: null };
+  try {
+    const parsed = JSON.parse(readFileSync(markerPath, 'utf-8')) as { daemonPid?: unknown };
+    const pid = parsed?.daemonPid;
+    if (typeof pid === 'number' && Number.isInteger(pid) && pid > 0) marker = { daemonPid: pid };
+  } catch {
+    // Keep daemonPid null.
+  }
+  if (ageMs < RECLAIM_HANDOFF_MIN_SPACING_MS) return true;
+  if (ageMs >= RECLAIM_HANDOFF_MAX_IN_FLIGHT_MS) return false;
+  return marker.daemonPid === null || isProcessAlive(marker.daemonPid);
+}
+
+/**
+ * #4809: a hook reaches the reclaim with about 7 s of its budget left, and the
+ * reclaim needs 9.5 s, so it declines with 'out-of-budget' on every hook
+ * event and a wedged worker stays down until some launcher without a deadline
+ * comes along (16 minutes in the report). Instead, launch a detached worker
+ * daemon and return: the daemon's duplicate gate (worker-service.ts, the
+ * `--daemon` branch) runs the same reclaim with no deadline, under the same
+ * evidence rules, then binds the port or exits 0. The caller holds the spawn
+ * lock, so at most one hook launches it, and the in-flight marker keeps the
+ * next hook events from launching another while it runs.
+ */
+function handOffReclaimToDaemon(port: number, scriptPath: string | null): void {
+  if (reclaimHandoffInFlight()) {
+    logger.debug('SYSTEM', 'A detached reclaim is already in flight; not launching another', { port });
+    return;
+  }
+  const runtimePath = resolveWorkerRuntimePath();
+  if (!runtimePath || !scriptPath) {
+    logger.warn('SYSTEM', 'Cannot hand the port reclaim to a detached daemon: Bun runtime or worker script not found', {
+      port,
+      hasRuntime: Boolean(runtimePath),
+      hasScript: Boolean(scriptPath),
+    });
+    return;
+  }
+  try {
+    writeReclaimHandoffMarker(port, null);
+  } catch (error: unknown) {
+    // Without the marker every hook event could launch a daemon; skip rather
+    // than risk a pile-up, and leave the reclaim to an unbudgeted launcher.
+    logger.warn('SYSTEM', 'Could not record the reclaim handoff; not launching it', {
+      port,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return;
+  }
+  try {
+    const spawned = spawnDetachedWorkerDaemon(
+      runtimePath,
+      scriptPath,
+      sanitizeEnv({ ...process.env, CLAUDE_MEM_WORKER_PORT: String(port) }),
+      process.platform,
+    );
+    if (spawned === undefined) {
+      // No daemon started: let the next hook event try again.
+      clearReclaimHandoffMarker();
+      return;
+    }
+    if (spawned > 0) {
+      try {
+        writeReclaimHandoffMarker(port, spawned);
+      } catch {
+        // The pid-less marker stays, and counts as in flight up to the bound.
+      }
+    }
+    logger.info('SYSTEM', 'Handed the port reclaim to a detached worker daemon; this hook event returns its fallback', {
+      port,
+      daemonPid: spawned > 0 ? spawned : null,
+    });
+  } catch (error: unknown) {
+    clearReclaimHandoffMarker();
+    logger.error('SYSTEM', 'Could not launch the detached reclaim daemon', { port, runtimePath, scriptPath },
+      error instanceof Error ? error : new Error(String(error)));
+  }
 }
 
 let aliveCache: boolean | null = null;
@@ -1646,9 +1990,8 @@ async function ensureWorkerReadyWithin(timeoutMs: number): Promise<boolean> {
   const spawnLockHeld = acquireSpawnLock();
   try {
     if (spawnLockHeld) {
-      // Same launch as ensureWorkerRunning: hidden on Windows (#3521) and
-      // with the daemon's cwd pinned to the data dir, not the caller's project
-      // (#3706).
+      // One detached spawnHidden launch on every platform, with the daemon's
+      // cwd pinned to the data dir, not the caller's project (#3521, #3706).
       const spawned = spawnDetachedWorkerDaemon(
         runtimePath,
         scriptPath,
@@ -1657,7 +2000,6 @@ async function ensureWorkerReadyWithin(timeoutMs: number): Promise<boolean> {
           CLAUDE_MEM_WORKER_PORT: String(getWorkerPort()),
         }),
         process.platform,
-        Math.max(1, remainingMs()),
       );
       if (spawned === undefined) return false;
     }
@@ -1797,8 +2139,7 @@ function releaseHookFailureLock(token: string): void {
   }
 }
 
-function parseHookFailureState(raw: string): HookFailureState {
-  const parsed = JSON.parse(raw) as Partial<HookFailureState>;
+function parseHookFailureState(parsed: Partial<HookFailureState>): HookFailureState {
   return {
     consecutiveFailures: typeof parsed.consecutiveFailures === 'number' && Number.isFinite(parsed.consecutiveFailures)
       ? Math.max(0, Math.floor(parsed.consecutiveFailures))
@@ -1819,14 +2160,25 @@ function parseHookFailureState(raw: string): HookFailureState {
 }
 
 function readHookFailureState(): HookFailureState {
+  return readHookFailureStateWithWriter().state;
+}
+
+/**
+ * preLatchWriter: the file has no thresholdTripped field, so a claude-mem
+ * version older than the latch wrote it last. Its count can span an outage
+ * that started on that older version.
+ */
+function readHookFailureStateWithWriter(): { state: HookFailureState; preLatchWriter: boolean } {
   try {
-    return parseHookFailureState(readFileSync(getHookFailuresPath(), 'utf-8'));
+    const parsed = JSON.parse(readFileSync(getHookFailuresPath(), 'utf-8')) as Partial<HookFailureState>;
+    const state = parseHookFailureState(parsed);
+    return { state, preLatchWriter: state.consecutiveFailures > 0 && parsed.thresholdTripped === undefined };
   } catch {
     // [ANTI-PATTERN IGNORED]: the failure-counter state file is optional and
     // absent (ENOENT) on every hook run until the first worker failure, so
     // logging here would fire on effectively every healthy invocation; the
     // recovery is the zeroed default state below.
-    return { consecutiveFailures: 0, lastFailureAt: 0, thresholdTripped: false };
+    return { state: { consecutiveFailures: 0, lastFailureAt: 0, thresholdTripped: false }, preLatchWriter: false };
   }
 }
 
@@ -1890,17 +2242,25 @@ export function getActiveHookType(): TelemetryHookType | null {
 }
 
 /**
- * The worker-outage notice. The worker is an optional background service, so
- * the notice only ever informs: it says memory is degraded, that nothing was
- * blocked, and how to recover. When this hook process diagnosed an orphaned
- * port, the port fix replaces the generic recovery hint.
+ * The worker-outage notice, read by the user and the agent. The worker is an
+ * optional background service, so the notice never blocks: it says memory is
+ * degraded, that nothing was blocked, and how to recover. When the recovery is
+ * a restart, the agent runs it itself and tells the user. The latch shows it
+ * once per session per outage, so each session restarts at most once. When
+ * this hook process diagnosed an orphaned or unbindable port, a restart cannot
+ * bind it either: the port fix replaces the restart.
  */
 function buildWorkerOutageNotice(consecutiveFailures: number): string {
   const recovery = unbindablePortDiagnosis !== null
     ? `The worker cannot bind port ${unbindablePortDiagnosis} on ${getWorkerHost()}: the system refuses it (EACCES or EADDRNOTAVAIL). ${UNBINDABLE_PORT_REMEDIATION}.`
     : orphanedPortDiagnosis !== null
       ? `Port ${orphanedPortDiagnosis} is held by an unreachable process that no PID file claims, so the worker cannot bind it. ${ORPHANED_PORT_REMEDIATION}.`
-      : 'Run `npx claude-mem restart`; if it keeps failing, run `npx claude-mem doctor`.';
+      : [
+        'Run `npx claude-mem restart`; if it keeps failing, run `npx claude-mem doctor`.',
+        '(Assistant: restart the worker yourself right now: run `npx claude-mem restart`, then `npx claude-mem status`',
+        'to confirm it is running. At the start of your reply, tell the user claude-mem was down and you restarted it.',
+        'If it is still down, run `npx claude-mem doctor` and report what it found.)',
+      ].join('\n');
   return `claude-mem worker unreachable for ${consecutiveFailures} consecutive hooks — memory features are degraded, but your prompts are not blocked. ${recovery}`;
 }
 
@@ -1955,6 +2315,36 @@ export function resetWorkerUnreachableState(): void {
 }
 
 /**
+ * True while a claimed auto-update supervisor may be restarting the worker on
+ * purpose (#6450): readInFlightAttempt judges the attempt 'running' and, when
+ * the attempt recorded how long it may run (supervisorDeadlineMs), it is still
+ * within that deadline. Without the field, readInFlightAttempt's live-pid
+ * ceiling still bounds it. During that window unreachable hooks should not
+ * trip the outage latch. Any read failure fails open to false so real outages
+ * still escalate.
+ */
+function isAutoUpdateInFlight(): boolean {
+  try {
+    const { state } = readAutoUpdateStateFile(path.join(DATA_DIR, AUTO_UPDATE_STATE_FILENAME));
+    const attempt = state.inFlightAttempt;
+    if (attempt === null) return false;
+    // Unclaimed (no supervisorPid): the supervisor records its pid before it
+    // runs anything (auto-update-apply.ts claimInFlightAttempt) and only its
+    // installer stops the worker, so an unclaimed attempt never stopped it.
+    if (attempt.supervisorPid === null) return false;
+    const now = Date.now();
+    if (readInFlightAttempt(attempt, now, isProcessAlive) !== 'running') return false;
+    return attempt.supervisorDeadlineMs === undefined
+      || Math.abs(now - attempt.startedAt) <= attempt.supervisorDeadlineMs;
+  } catch (error: unknown) {
+    logger.debug('SYSTEM', 'Could not read auto-update state; treating worker outage normally', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
+/**
  * Count one worker-unreachable hook. Never blocks and never exits: a memory
  * outage must not stop the user's prompt, Read or Stop (plan-17 step 2).
  *
@@ -1974,6 +2364,15 @@ export async function recordWorkerUnreachable(): Promise<number> {
     workerUnreachableRecordedThisProcess = true;
   }
 
+  // An in-flight auto-update restarts the worker on purpose (#6450): skip
+  // counting and escalating while its supervisor is still running, so open
+  // sessions are not told to run `npx claude-mem restart` during a planned
+  // restart. Once the attempt finishes, its supervisor is gone, or it passes
+  // its recorded deadline, unreachable hooks count and escalate normally.
+  if (isAutoUpdateInFlight()) {
+    return readHookFailureState().consecutiveFailures;
+  }
+
   const lockToken = await acquireHookFailureLock();
   if (lockToken === null) {
     return readHookFailureState().consecutiveFailures;
@@ -1981,8 +2380,10 @@ export async function recordWorkerUnreachable(): Promise<number> {
 
   let next: HookFailureState;
   let shouldEscalate = false;
+  let preLatchState = false;
   try {
-    const state = readHookFailureState();
+    const { state, preLatchWriter } = readHookFailureStateWithWriter();
+    preLatchState = preLatchWriter;
     next = {
       consecutiveFailures: state.consecutiveFailures + 1,
       lastFailureAt: Date.now(),
@@ -2012,6 +2413,7 @@ export async function recordWorkerUnreachable(): Promise<number> {
       error_mode: 'worker_unavailable',
       consecutive_failures: next.consecutiveFailures,
       threshold_tripped: true,
+      pre_latch_state: preLatchState,
     });
     // DIAGNOSTIC only (stderr, bypassing the hook's stderr buffer). This used
     // to be emitBlockingError, whose exit 2 blocked the user's prompt on

@@ -62,16 +62,17 @@
  */
 
 import { execFile } from 'node:child_process';
-import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { readdirSync, readFileSync, readlinkSync, statSync, promises as fsPromises } from 'node:fs';
 import { promisify } from 'node:util';
 import { logger } from '../utils/logger.js';
 import { killProcessTree } from './kill-process-tree.js';
 import { isPidAlive, type PidInfo } from '../supervisor/process-registry.js';
 import { readOwnedWorkerPidInfo } from '../supervisor/index.js';
 import { waitForHealth } from '../services/infrastructure/HealthMonitor.js';
-import { captureProcessStartToken, isSameProcess, normalizeProcessName } from './process-identity.js';
+import { captureProcessStartToken, isSameProcess, isSameProcessStartToken, normalizeProcessName, startTokenProbeEnv, withUtcStartTokenPrefix } from './process-identity.js';
 import { readWedgedWorkerUptimeSeconds } from './hook-constants.js';
-import { DATA_DIR } from './paths.js';
+import { DATA_DIR, USER_SETTINGS_PATH, paths } from './paths.js';
+import { SettingsDefaultsManager } from './SettingsDefaultsManager.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -277,7 +278,10 @@ export function parseLinuxProcStat(raw: string): { ppid: number; startToken: str
  * this platform — the same agreement readProcessTablePosix() in
  * kill-process-tree.ts relies on (and asserts by test). LC_ALL/LANG are
  * pinned so a locale-formatted date would not compare unequal on the
- * revalidation.
+ * revalidation, and TZ is pinned with them (#5311): ps prints lstart in the
+ * calling process's zone, and a token that shifts with it misreads every
+ * zone change as PID reuse. The rows carry the same utc: prefix the
+ * single-PID reader stamps, so the byte-identical agreement survives.
  */
 async function readMacProcessTableWithNames(capMs?: number): Promise<WindowsProcessRow[]> {
   let stdout: string;
@@ -285,7 +289,7 @@ async function readMacProcessTableWithNames(capMs?: number): Promise<WindowsProc
     const result = await execFileAsync('ps', ['-eo', 'pid=,ppid=,uid=,lstart=,command='], {
       timeout: cappedTimeoutMs(10_000, capMs),
       maxBuffer: 32 * 1024 * 1024,
-      env: { ...process.env, LC_ALL: 'C', LANG: 'C' },
+      env: startTokenProbeEnv(process.env),
     });
     stdout = result.stdout;
   } catch (error) {
@@ -305,7 +309,8 @@ export function parseMacProcessTable(stdout: string): WindowsProcessRow[] {
   for (const line of stdout.split('\n')) {
     // lstart is `EEE MMM d HH:mm:ss yyyy` — five fields with whatever internal
     // padding ps printed, preserved verbatim so the token byte-matches the
-    // later revalidation read. The command line follows it.
+    // later revalidation read (which stamps the same utc: prefix onto the
+    // same string). The command line follows it.
     const match = line.trim().match(
       /^(\d+)\s+(\d+)\s+(\d+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.*)$/
     );
@@ -316,7 +321,7 @@ export function parseMacProcessTable(stdout: string): WindowsProcessRow[] {
       uid: Number.parseInt(match[3]!, 10),
       name: normalizeProcessName(match[5]!.split(' ')[0] ?? ''),
       cmdline: match[5]!.trim().length > 0 ? match[5]! : null,
-      startToken: match[4]!.trim(),
+      startToken: withUtcStartTokenPrefix(match[4]!.trim()),
     });
   }
   return rows;
@@ -390,8 +395,87 @@ export function parsePidLines(output: string): number[] {
   return [...pids];
 }
 
-/** Full command line of a POSIX process, or null when it cannot be read. */
-async function readPosixCommandLine(pid: number, capMs?: number): Promise<string | null> {
+/**
+ * Linux counterpart of listListeningOwnerPidsPosix, read from /proc like this
+ * module's other Linux reads: the LISTEN sockets on `port` from
+ * /proc/net/tcp{,6}, then the processes holding one of those inodes. BusyBox
+ * `lsof` ignores `-iTCP -sTCP:LISTEN -t` and lists every open file of every
+ * process, so every PID it printed looked like an owner (#5098). As with `lsof`
+ * run as the user, only the user's own processes' fds are readable. Null when
+ * /proc/net/tcp cannot be read. Exported for tests.
+ */
+export function listListeningOwnerPidsLinux(port: number): number[] | null {
+  const inodes = new Set<string>();
+  let readAnyTable = false;
+  for (const table of ['/proc/net/tcp', '/proc/net/tcp6']) {
+    let text: string;
+    try {
+      text = readFileSync(table, 'utf-8');
+    } catch {
+      continue; // tcp6 is absent on a kernel without IPv6
+    }
+    readAnyTable = true;
+    for (const inode of parseProcNetTcpListenInodes(text, port)) inodes.add(inode);
+  }
+  if (!readAnyTable) {
+    logger.warn('PROCESS', 'Cannot read /proc/net/tcp, so the worker port owner cannot be verified', { port });
+    return null;
+  }
+  if (inodes.size === 0) return [];
+  const owners = new Set<number>();
+  for (const entry of readdirSync('/proc')) {
+    if (!/^\d+$/.test(entry)) continue;
+    let fds: string[];
+    try {
+      fds = readdirSync(`/proc/${entry}/fd`);
+    } catch {
+      continue; // another user's process, or exited
+    }
+    for (const fd of fds) {
+      let target: string;
+      try {
+        target = readlinkSync(`/proc/${entry}/fd/${fd}`);
+      } catch {
+        continue;
+      }
+      const socket = /^socket:\[(\d+)\]$/.exec(target);
+      if (socket && inodes.has(socket[1])) {
+        owners.add(Number.parseInt(entry, 10));
+        break;
+      }
+    }
+  }
+  return [...owners];
+}
+
+/** Inodes of the LISTEN (state 0A) sockets on `port` in a /proc/net/tcp or tcp6 table. Pure and exported for tests. */
+export function parseProcNetTcpListenInodes(table: string, port: number): string[] {
+  const portHex = port.toString(16).toUpperCase().padStart(4, '0');
+  const inodes: string[] = [];
+  // Columns: sl local_address rem_address st tx_queue:rx_queue tr:tm->when retrnsmt uid timeout inode
+  for (const line of table.split(/\r?\n/).slice(1)) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 10) continue;
+    const localPort = fields[1].split(':').pop()?.toUpperCase();
+    if (localPort === portHex && fields[3] === '0A' && fields[9] !== '0') inodes.push(fields[9]);
+  }
+  return inodes;
+}
+
+/**
+ * Full command line of a POSIX process, or null when it cannot be read. Linux
+ * reads /proc/<pid>/cmdline, joined as readLinuxProcessTableWithNames does:
+ * BusyBox `ps` has no `-p` and no `command` field, so the `ps` read always
+ * failed there and no wedged worker was ever reclaimed (#5098). Exported for tests.
+ */
+export async function readPosixCommandLine(pid: number, capMs?: number): Promise<string | null> {
+  if (process.platform === 'linux') {
+    try {
+      return readFileSync(`/proc/${pid}/cmdline`, 'utf-8').split('\0').filter(Boolean).join(' ') || null;
+    } catch {
+      return null;
+    }
+  }
   try {
     const result = await execFileAsync('ps', ['-p', String(pid), '-o', 'command='], { timeout: cappedTimeoutMs(5_000, capMs) });
     const cmdline = result.stdout.trim();
@@ -440,6 +524,7 @@ export type GhostPortReclaimResult =
         // Wedged-worker path refusals — our worker is alive but not provably wedged:
         | 'owner-booting' // inside its boot/migration grace (pid-file age)
         | 'owner-responding' // answered a health re-probe
+        | 'owner-progressing' // silent, but its heartbeat is fresh: slow, not dead
         | 'owner-identity-mismatch' // start token or command line is not our worker
         | 'out-of-budget'; // a caller's hook deadline leaves too little to finish (RECLAIM_MIN_BUDGET_MS)
       killedPids?: number[];
@@ -500,6 +585,12 @@ export interface GhostPortReclaimDeps {
   readIdentity?: (pid: number, capMs?: number) => Promise<ProcessIdentity>;
   /** Minimum worker age (seconds) before a silent worker may count as wedged. */
   minOwnerAgeSeconds?: number;
+  /** The worker's own liveness heartbeat, or null when it has written none (or it is unreadable). */
+  readHeartbeat?: () => WorkerHeartbeat | null;
+  /** A heartbeat younger than this (ms) means the worker's event loop still turns. */
+  heartbeatStaleMs?: number;
+  /** A fresh heartbeat spares the worker only if it finished an HTTP response within this long (ms). */
+  maxSilentProtectionMs?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   /** Deadline (read with `now`) of a caller spending a hook budget; absent or null for none. */
@@ -513,6 +604,9 @@ interface WedgedReclaimDeps {
   probeHealth: (port: number) => Promise<boolean>;
   readIdentity: (pid: number) => Promise<ProcessIdentity>;
   minOwnerAgeSeconds: number;
+  readHeartbeat: () => WorkerHeartbeat | null;
+  heartbeatStaleMs: number;
+  maxSilentProtectionMs: number;
   now: () => number;
   sleep: (ms: number) => Promise<void>;
   /** False when a kill could no longer finish inside the caller's deadline. */
@@ -554,7 +648,7 @@ async function reclaimWedgedOwnedWorker(
   const owned = deps.readOwnedWorker();
   if (owned === null || owned.port !== port) return null;
   const refuse = (
-    reason: 'owner-booting' | 'owner-responding' | 'owner-identity-mismatch' | 'netstat-unreadable' | 'out-of-budget',
+    reason: 'owner-booting' | 'owner-responding' | 'owner-progressing' | 'owner-identity-mismatch' | 'netstat-unreadable' | 'out-of-budget',
     details: Record<string, unknown> = {},
   ): GhostPortReclaimResult => {
     logger.info('PROCESS', 'Wedged-worker reclaim declined', { port, pid: owned.pid, reason, ...details });
@@ -585,10 +679,48 @@ async function reclaimWedgedOwnedWorker(
     return null;
   }
 
+  // Silence is not death. Under on-access antivirus a worker's event loop can
+  // be held in slow synchronous file opens (traced up to 2 s each), and a held
+  // loop misses health probes. After one such reclaim the restart re-ran the
+  // backfill, and health came back about 9 minutes after the kill. The worker
+  // publishes its own heartbeat: a timer (which runs only when the loop turns)
+  // stamps beatAtMs, and lastResponseAtMs is when it last finished any HTTP
+  // response. A fresh beat alone cannot tell a slow worker from one whose loop
+  // turns while every request hangs, so it spares the worker only while that
+  // worker has finished a response within maxSilentProtectionMs. The worker
+  // writes both fields, so a recovery resets the window by itself and no hook
+  // keeps state of its own. A heartbeat from another pid (an earlier run), or
+  // none at all (an older worker), keeps the previous verdict.
+  const heartbeat = deps.readHeartbeat();
+  if (heartbeat !== null && heartbeat.pid === owned.pid) {
+    const nowMs = deps.now();
+    const heartbeatAgeMs = Math.max(0, nowMs - heartbeat.beatAtMs);
+    const sinceLastResponseMs = Math.max(0, nowMs - heartbeat.lastResponseAtMs);
+    if (heartbeatAgeMs < deps.heartbeatStaleMs) {
+      if (sinceLastResponseMs < deps.maxSilentProtectionMs) {
+        return refuse('owner-progressing', {
+          heartbeatAgeMs: Math.round(heartbeatAgeMs),
+          sinceLastResponseMs: Math.round(sinceLastResponseMs),
+        });
+      }
+      logger.warn('PROCESS', 'Worker finished no response within the protection window despite a fresh liveness heartbeat', {
+        port,
+        pid: owned.pid,
+        sinceLastResponseMs: Math.round(sinceLastResponseMs),
+        maxSilentProtectionMs: deps.maxSilentProtectionMs,
+      });
+    }
+  }
+
   const identity = await deps.readIdentity(owned.pid);
+  // isSameProcessStartToken, not ===: a PID file written before the UTC pin
+  // (#5311) holds a local-time token no pinned read can reproduce. A skew of a
+  // possible UTC offset must fall through to the command-line check below
+  // instead of refusing as owner-identity-mismatch — which is exactly the
+  // recycle deadlock this module exists to break.
   const tokenMismatch = owned.startToken !== undefined
     && identity.startToken !== null
-    && identity.startToken !== owned.startToken;
+    && !isSameProcessStartToken(identity.startToken, owned.startToken);
   if (tokenMismatch || identity.cmdline === null || !WORKER_CMDLINE_PATTERN.test(identity.cmdline)) {
     return refuse('owner-identity-mismatch', { tokenMismatch, hasCmdline: identity.cmdline !== null });
   }
@@ -698,7 +830,11 @@ export async function reclaimGhostListeningPort(
   }
 
   const readOwners = deps.listOwners
-    ?? ((p: number, capMs?: number) => (isWin32() ? listListeningOwnerPids(p, capMs) : listListeningOwnerPidsPosix(p, capMs)));
+    ?? ((p: number, capMs?: number) => (isWin32()
+      ? listListeningOwnerPids(p, capMs)
+      : process.platform === 'linux'
+        ? Promise.resolve(listListeningOwnerPidsLinux(p))
+        : listListeningOwnerPidsPosix(p, capMs)));
   const listOwners = (p: number) => readOwners(p, readCapMs());
   const readProcessTable = deps.readTable ?? readWindowsProcessTableWithNames;
   const readTable = () => readProcessTable(readCapMs());
@@ -717,6 +853,9 @@ export async function reclaimGhostListeningPort(
     probeHealth: deps.probeHealth ?? ((p: number) => waitForHealth(p, WEDGED_HEALTH_PROBE_TIMEOUT_MS)),
     readIdentity: (pid: number) => readIdentity(pid, readCapMs()),
     minOwnerAgeSeconds: deps.minOwnerAgeSeconds ?? readWedgedWorkerUptimeSeconds(),
+    readHeartbeat: deps.readHeartbeat ?? (() => readWorkerHeartbeat()),
+    heartbeatStaleMs: deps.heartbeatStaleMs ?? readWorkerHeartbeatStaleMs(),
+    maxSilentProtectionMs: deps.maxSilentProtectionMs ?? MAX_SILENT_PROTECTION_MS,
     now,
     sleep: deps.sleep ?? ((ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms))),
     hasKillBudget: () => !lacksBudget(RECLAIM_KILL_BUDGET_MS),
@@ -982,4 +1121,105 @@ export async function reclaimOrphanChromaDataDirWriters(deps: OrphanSweepDeps): 
     }
   }
   return { killedPids };
+}
+
+/** How often the worker refreshes its liveness heartbeat file. */
+export const WORKER_HEARTBEAT_INTERVAL_MS = 5_000;
+export const WORKER_HEARTBEAT_STALE_DEFAULT_MS = 120_000;
+const WORKER_HEARTBEAT_STALE_BOUNDS_MS = { min: 10_000, max: 3_600_000 } as const;
+
+/**
+ * CLAUDE_MEM_WORKER_HEARTBEAT_STALE_MS from the environment, else settings.json,
+ * else the default. Hooks are short processes, so each reclaim reads it afresh.
+ */
+export function readWorkerHeartbeatStaleMs(
+  env: NodeJS.ProcessEnv = process.env,
+  settingsPath: string = USER_SETTINGS_PATH,
+): number {
+  const raw = env.CLAUDE_MEM_WORKER_HEARTBEAT_STALE_MS
+    ?? SettingsDefaultsManager.loadFromFile(settingsPath, false, { readOnly: true }).CLAUDE_MEM_WORKER_HEARTBEAT_STALE_MS;
+  const value = Number(raw);
+  return Number.isSafeInteger(value)
+    && value >= WORKER_HEARTBEAT_STALE_BOUNDS_MS.min
+    && value <= WORKER_HEARTBEAT_STALE_BOUNDS_MS.max
+    ? value
+    : WORKER_HEARTBEAT_STALE_DEFAULT_MS;
+}
+
+/**
+ * A fresh liveness heartbeat spares a silent worker only while it has finished
+ * an HTTP response within this long: a worker with no completed response for
+ * 10 minutes is judged as before, whatever its heartbeat says.
+ */
+export const MAX_SILENT_PROTECTION_MS = 600_000;
+
+/** What the worker publishes about itself. Only the worker ever writes it. */
+export interface WorkerHeartbeat {
+  /** The worker process that wrote it; a heartbeat from any other pid is ignored. */
+  pid: number;
+  /** When the heartbeat timer last ran (ms epoch). Fresh means the event loop turns. */
+  beatAtMs: number;
+  /** When the worker last finished an HTTP response (ms epoch), or when it started if it has finished none. */
+  lastResponseAtMs: number;
+}
+
+/** The worker's heartbeat, or null when there is none or it does not parse as one. */
+export function readWorkerHeartbeat(heartbeatPath: string = paths.workerHeartbeat()): WorkerHeartbeat | null {
+  try {
+    const parsed = JSON.parse(readFileSync(heartbeatPath, 'utf8')) as Partial<WorkerHeartbeat> | null;
+    if (parsed
+      && Number.isSafeInteger(parsed.pid)
+      && Number.isFinite(parsed.beatAtMs)
+      && Number.isFinite(parsed.lastResponseAtMs)) {
+      return { pid: parsed.pid!, beatAtMs: parsed.beatAtMs!, lastResponseAtMs: parsed.lastResponseAtMs! };
+    }
+  } catch {
+    // No heartbeat yet (an older worker, or before the first beat).
+  }
+  return null;
+}
+
+export interface WorkerHeartbeatOptions {
+  /** When the worker last finished an HTTP response (ms epoch), or null if it has finished none. */
+  readLastResponseAtMs: () => number | null;
+  heartbeatPath?: string;
+  intervalMs?: number;
+  pid?: number;
+  now?: () => number;
+}
+
+/**
+ * Publish the heartbeat from an unref'd timer. The timer fires only when the
+ * event loop turns, so beatAtMs measures progress. Each beat writes a temp
+ * file and renames it over the heartbeat, so a hook never reads a torn one.
+ * The write is async (a thread-pool thread waits on a slow filesystem, not
+ * the loop), and a failed write is ignored: a missing or stale heartbeat only
+ * restores the old verdict.
+ */
+export function startWorkerHeartbeat(options: WorkerHeartbeatOptions): () => void {
+  const heartbeatPath = options.heartbeatPath ?? paths.workerHeartbeat();
+  const pid = options.pid ?? process.pid;
+  const now = options.now ?? Date.now;
+  const startedAtMs = now();
+  const tmpPath = `${heartbeatPath}.${pid}.tmp`;
+  // One write at a time: on a slow filesystem a second beat truncating the
+  // temp file while the first renames it could publish a torn heartbeat.
+  let writing = false;
+  const beat = () => {
+    if (writing) return;
+    writing = true;
+    const heartbeat: WorkerHeartbeat = {
+      pid,
+      beatAtMs: now(),
+      lastResponseAtMs: options.readLastResponseAtMs() ?? startedAtMs,
+    };
+    void fsPromises.writeFile(tmpPath, JSON.stringify(heartbeat))
+      .then(() => fsPromises.rename(tmpPath, heartbeatPath))
+      .catch(() => {})
+      .finally(() => { writing = false; });
+  };
+  beat();
+  const timer = setInterval(beat, options.intervalMs ?? WORKER_HEARTBEAT_INTERVAL_MS);
+  timer.unref?.();
+  return () => clearInterval(timer);
 }

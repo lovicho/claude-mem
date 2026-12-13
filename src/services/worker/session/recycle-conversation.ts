@@ -56,7 +56,7 @@ export async function loadSessionStartContext(
       // XML, so the batch is confirmed and dropped while the banner keeps
       // itself up (#4221).
       includeHealthWarning: false,
-    });
+    }, false, { execution: 'worker' });
     logger.info('SESSION', 'Briefed the observer generation with session-start context', {
       sessionId: session.sessionDbId,
       project: session.project,
@@ -155,7 +155,11 @@ export async function recycleObserverConversation(
   session.consecutiveContextOverflows = attempts;
 
   // The observations are fine; the conversation carrying them is what filled up.
-  await sessionManager.resetProcessingToPending(session.sessionDbId);
+  if (session.transientMessageSource) {
+    session.transientMessageSource.resetProcessingToPending();
+  } else {
+    await sessionManager.resetProcessingToPending(session.sessionDbId);
+  }
 
   if (attempts > MAX_CONSECUTIVE_RECYCLES) {
     // Drop the conversation here too. Leaving it in place meant the next start

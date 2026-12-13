@@ -1,17 +1,33 @@
 
+import os from 'os';
 import path from 'path';
 import { logger } from '../utils/logger.js';
 
+/**
+ * Parse a stored observation list column (`facts`, `concepts`, `files_read`,
+ * `files_modified`) into its string entries. Columns outside the JSON-array
+ * contract (#3423: a plain string such as a CJK fact or a single file path
+ * stored verbatim) become one entry instead of being dropped, matching the
+ * sibling parsers in `src/services/sync/string-list-field.ts` and
+ * `src/ui/viewer/utils/stored-string-list.ts` — the timeline was the only
+ * copy still discarding them.
+ */
 export function parseJsonArray(json: string | null): string[] {
   if (!json) return [];
   try {
     const parsed = JSON.parse(json);
-    return Array.isArray(parsed) ? parsed.filter((item): item is string => typeof item === 'string') : [];
+    if (Array.isArray(parsed)) {
+      return parsed.filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+    }
+    if (typeof parsed === 'string') {
+      return parsed.trim() ? [parsed] : [];
+    }
+    return [];
   } catch (err: unknown) {
-    logger.debug('PARSER', 'Failed to parse JSON array, using empty fallback', {
+    logger.debug('PARSER', 'Failed to parse JSON array, using plain string fallback', {
       preview: json?.substring(0, 50)
     }, err instanceof Error ? err : new Error(String(err)));
-    return [];
+    return json.trim() ? [json] : [];
   }
 }
 
@@ -49,16 +65,43 @@ function safeFormat(format: () => string, fallback: () => string): string {
   }
 }
 
+const DATE_TIME_OPTIONS: Intl.DateTimeFormatOptions = {
+  month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true,
+};
+const TIME_OPTIONS: Intl.DateTimeFormatOptions = {
+  hour: 'numeric', minute: '2-digit', hour12: true,
+};
+const DATE_OPTIONS: Intl.DateTimeFormatOptions = {
+  month: 'short', day: 'numeric', year: 'numeric',
+};
+
+/**
+ * Reuse ICU formatters within one timeline render. Construct lazily so an
+ * empty timeline does no locale work, and never share them across requests:
+ * a later render must observe the current system time zone.
+ */
+export function createTimelineDateFormatters() {
+  const cached = (options: Intl.DateTimeFormatOptions, fallback: (date: Date) => string) => {
+    let formatter: Intl.DateTimeFormat | undefined;
+    return (dateInput: string | number): string => {
+      const date = new Date(dateInput);
+      return guardInvalid(date, d => safeFormat(
+        () => (formatter ??= new Intl.DateTimeFormat('en-US', options)).format(d),
+        () => fallback(d),
+      ));
+    };
+  };
+  return {
+    formatDate: cached(DATE_OPTIONS, isoDay),
+    formatTime: cached(TIME_OPTIONS, isoClock),
+    formatDateTime: cached(DATE_TIME_OPTIONS, d => `${isoDay(d)} ${isoClock(d)}`),
+  };
+}
+
 export function formatDateTime(dateInput: string | number): string {
   const date = new Date(dateInput);
   return safeFormat(
-    () => date.toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true
-    }),
+    () => date.toLocaleString('en-US', DATE_TIME_OPTIONS),
     () => guardInvalid(date, d => `${isoDay(d)} ${isoClock(d)}`)
   );
 }
@@ -66,23 +109,24 @@ export function formatDateTime(dateInput: string | number): string {
 export function formatTime(dateInput: string | number): string {
   const date = new Date(dateInput);
   return safeFormat(
-    () => date.toLocaleString('en-US', {
-      hour: 'numeric',
-      minute: '2-digit',
-      hour12: true
-    }),
+    () => date.toLocaleString('en-US', TIME_OPTIONS),
     () => guardInvalid(date, isoClock)
   );
+}
+
+/**
+ * Shorten a formatTime() clock ("3:05 PM" -> "3:05p"). ICU 72+ (Node 20+,
+ * recent Bun) puts U+202F NARROW NO-BREAK SPACE before the meridiem, so the
+ * separator is matched as any whitespace rather than a literal space.
+ */
+export function compactTime(time: string): string {
+  return time.toLowerCase().replace(/\s+([ap])m\b/g, '$1');
 }
 
 export function formatDate(dateInput: string | number): string {
   const date = new Date(dateInput);
   return safeFormat(
-    () => date.toLocaleString('en-US', {
-      month: 'short',
-      day: 'numeric',
-      year: 'numeric'
-    }),
+    () => date.toLocaleString('en-US', DATE_OPTIONS),
     () => guardInvalid(date, isoDay)
   );
 }
@@ -109,7 +153,7 @@ export function formatHeaderDateTime(now: Date = new Date()): string {
         hour: 'numeric',
         minute: '2-digit',
         hour12: true
-      }).toLowerCase().replace(' ', '');
+      }).toLowerCase().replace(/\s+/g, '');
       const tz = now.toLocaleTimeString('en-US', { timeZoneName: 'short' }).split(' ').pop();
       return `${date} ${time} ${tz}`;
     },
@@ -117,9 +161,32 @@ export function formatHeaderDateTime(now: Date = new Date()): string {
   );
 }
 
-export function toRelativePath(filePath: string, cwd: string): string {
-  if (path.isAbsolute(filePath)) {
-    return path.relative(cwd, filePath);
+function isInside(relative: string): boolean {
+  return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+/**
+ * How a file is labelled in context and search output: relative to the
+ * project when it lives inside it, otherwise `~/...` when it lives under the
+ * home directory. A file outside the project (`~/.ssh/config`, `~/.gemini/...`)
+ * would otherwise render as a long `../../../../../../` climb that depends on
+ * how deep the checkout is and does not say where the file is.
+ */
+export function toRelativePath(filePath: string, cwd: string, homeDir: string = os.homedir()): string {
+  if (!path.isAbsolute(filePath)) {
+    return filePath;
+  }
+  const fromCwd = path.relative(cwd, filePath);
+  if (isInside(fromCwd)) {
+    // Timeline labels are display text, not filesystem paths. Keep them stable
+    // across Windows and POSIX, where path.relative uses different separators.
+    return fromCwd.split(path.sep).join('/');
+  }
+  if (homeDir) {
+    const fromHome = path.relative(homeDir, filePath);
+    if (fromHome && isInside(fromHome)) {
+      return `~/${fromHome.split(path.sep).join('/')}`;
+    }
   }
   return filePath;
 }
@@ -166,6 +233,7 @@ export function groupByDate<T>(
   options: GroupByDateOptions = {}
 ): Map<string, T[]> {
   const { order = 'asc' } = options;
+  const { formatDate } = createTimelineDateFormatters();
   const itemsByDay = new Map<string, T[]>();
   for (const item of items) {
     const itemDate = getDate(item);

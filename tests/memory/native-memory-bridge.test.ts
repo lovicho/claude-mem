@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'bun:test';
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync, renameSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readdirSync, rmSync, symlinkSync, writeFileSync, renameSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { Database } from 'bun:sqlite';
@@ -25,7 +25,9 @@ describe('native memory lookup recognition', () => {
   });
   it('scopes custom roots exactly, rejects sibling-prefix paths and traversal', () => {
     expect(memorySearchQuery(hook('Read', { file_path: '/notes/own/lesson.md' }), ['/notes/own'])).toBe('lesson');
-    expect(memorySearchLookup(hook('Read', { file_path: '/notes/own/lesson.md' }), ['/notes/own'])).toEqual({query:'lesson',memoryPath:'/notes/own/lesson.md'});
+    // memoryPath comes back resolved against the session cwd, so its absolute
+    // form is host-shaped (D:\notes\... on Windows); a POSIX literal cannot match there.
+    expect(memorySearchLookup(hook('Read', { file_path: '/notes/own/lesson.md' }), ['/notes/own'])).toEqual({query:'lesson',memoryPath:path.resolve('/project', '/notes/own/lesson.md')});
     expect(memorySearchQuery(hook('Read', { file_path: '/notes/own-other/lesson.md' }), ['/notes/own'])).toBeNull();
     expect(memorySearchQuery(hook('Read', { file_path: '/notes/own/../private/lesson.md' }), ['/notes/own'])).toBeNull();
   });
@@ -53,6 +55,45 @@ describe('native memory lookup recognition', () => {
 });
 
 describe('memory folder watcher', () => {
+  it('reaches stable notes beyond the first 500 Markdown entries and notices later edits', () => {
+    const root = temp();
+    for (let i = 0; i < 501; i++) writeFileSync(path.join(root, `note-${i}.md`), '');
+    // Use the filesystem's enumeration order. Updating the file leaves the directory entries intact.
+    const entries = readdirSync(root, { withFileTypes: true });
+    const last = path.join(root, entries[500].name);
+    writeFileSync(last, 'First revision');
+    const saved: string[] = [];
+    const watcher = new MemoryFileWatcher([{ path: root, project: 'notes' }], note => saved.push(note.text), 10);
+    try {
+      for (let tick = 0; tick < 6; tick++) watcher.scan(tick * 20);
+      expect(saved).toEqual(['First revision']);
+      writeFileSync(last, 'Second revision');
+      for (let tick = 6; tick < 12; tick++) watcher.scan(tick * 20);
+      expect(saved).toEqual(['First revision', 'Second revision']);
+    } finally { watcher.stop(); }
+  });
+
+  it('bounds each poll and keeps a smaller root responsive while the larger root advances', () => {
+    const large = temp(), small = temp();
+    for (let i = 0; i < 501; i++) writeFileSync(path.join(large, `${i}.md`), String(i));
+    writeFileSync(path.join(small, 'small.md'), 'small');
+    const saved: string[] = [];
+    const watcher = new MemoryFileWatcher(
+      [{ path: large, project: 'large' }, { path: small, project: 'small' }],
+      note => saved.push(note.text), 10,
+    );
+    try {
+      for (let tick = 0; tick < 8; tick++) {
+        const before = saved.length;
+        watcher.scan(tick * 20);
+        expect(saved.slice(before).filter(text => text !== 'small').length).toBeLessThanOrEqual(500);
+        if (tick === 1) expect(saved).toContain('small');
+      }
+      expect(saved.length).toBe(502);
+      expect(new Set(saved).size).toBe(502);
+    } finally { watcher.stop(); }
+  });
+
   it('preserves edited note narratives with real title dedup enabled, then deduplicates a restarted watcher', () => {
     const root = temp();
     const previousDedup = process.env.CLAUDE_MEM_DEDUP_ENABLED;
@@ -109,12 +150,36 @@ describe('memory folder watcher', () => {
     expect(saved).toHaveLength(3);
   });
 
-  it('refuses symlinks, oversize and non-Markdown files; retries failed saves', () => {
+  // Creating a symlink needs a privilege Windows does not grant by default
+  // (EPERM without Developer Mode or admin). Probe once instead of assuming
+  // the platform, so the refusal test below runs wherever symlinks can exist.
+  const canCreateSymlinks = (() => {
+    const probeDir = mkdtempSync(path.join(tmpdir(), 'cmem-symlink-probe-'));
+    try {
+      symlinkSync(path.join(probeDir, 'missing.md'), path.join(probeDir, 'link.md'));
+      return true;
+    } catch {
+      return false;
+    } finally {
+      rmSync(probeDir, { recursive: true, force: true });
+    }
+  })();
+
+  it.skipIf(!canCreateSymlinks)('refuses symlinked note files and directories', () => {
     const root = temp();
     const outside = temp();
     writeFileSync(path.join(outside, 'secret.md'), 'outside note');
     symlinkSync(path.join(outside, 'secret.md'), path.join(root, 'link.md'));
     symlinkSync(outside, path.join(root, 'linked-dir'));
+    const saved: SaveMemoryInput[] = [];
+    const watcher = new MemoryFileWatcher([{ path: root, project: 'p' }], note => saved.push(note), 10);
+    watcher.scan(0);
+    watcher.scan(11);
+    expect(saved).toEqual([]);
+  });
+
+  it('refuses oversize and non-Markdown files; retries failed saves', () => {
+    const root = temp();
     writeFileSync(path.join(root, 'big.md'), 'x'.repeat(65_537));
     writeFileSync(path.join(root, 'skip.txt'), 'not Markdown');
     writeFileSync(path.join(root, 'allowed.md'), 'allowed');
@@ -132,7 +197,8 @@ describe('memory folder watcher', () => {
     const root = temp();
     writeFileSync(path.join(root, 'note.md'), 'durable preference');
     const db = new Database(':memory:');
-    db.exec('CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, project TEXT, metadata TEXT)');
+    db.exec(`CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, project TEXT, metadata TEXT, memory_session_id TEXT);
+      CREATE TABLE sdk_sessions (memory_session_id TEXT PRIMARY KEY, platform_source TEXT)`);
     const manager = {
       getConnection: () => db,
       getSessionStore: () => ({ getOrCreateManualSession: () => 'manual', storeObservation: (_session: string, project: string, observation: {title: string; metadata: string}) => {
@@ -162,21 +228,59 @@ describe('memory folder watcher', () => {
     expect(nudged).toBe(1);
   });
 
-  it('deduplicates the same file fingerprint across concurrent processes', async () => {
+  it('waits for an uncommitted file fingerprint before deduplicating across processes', async () => {
     const root = temp();
     const database = path.join(root, 'race.db');
     const db = new Database(database);
-    db.exec('PRAGMA journal_mode=WAL; CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, project TEXT, metadata TEXT)');
+    db.exec(`PRAGMA journal_mode=WAL; CREATE TABLE observations (id INTEGER PRIMARY KEY, title TEXT, project TEXT, metadata TEXT, memory_session_id TEXT);
+      CREATE TABLE sdk_sessions (memory_session_id TEXT PRIMARY KEY, platform_source TEXT)`);
     const module = path.resolve(import.meta.dir, '../../src/services/memory/save-memory.ts');
     const worker = path.join(root, 'save-race.ts');
     writeFileSync(worker, `import {Database} from 'bun:sqlite';
 import {saveMemory} from ${JSON.stringify(module)};
 const db = new Database(${JSON.stringify(database)}); db.exec('PRAGMA busy_timeout=5000');
-const manager = {getConnection:()=>db,getSessionStore:()=>({getOrCreateManualSession:()=> 'manual',storeObservation:(_s,p,o)=>{const r=db.query('INSERT INTO observations (title, project, metadata) VALUES (?,?,?)').run(o.title,p,o.metadata);return {id:Number(r.lastInsertRowid),createdAtEpoch:0};}}),getCloudSync:()=>null,getChromaSync:()=>null};
-saveMemory(manager,'p',{text:'note',metadata:{sourceFingerprint:'shared-race-fingerprint'}}); db.close();`);
-    const children = Array.from({length: 4}, () => Bun.spawn([process.execPath, worker], { stdout: 'pipe', stderr: 'pipe' }));
-    expect(await Promise.all(children.map(child => child.exited))).toEqual([0, 0, 0, 0]);
-    expect((db.query('SELECT COUNT(*) AS n FROM observations').get() as {n: number}).n).toBe(1);
-    db.close();
+const manager = {getConnection:()=>({
+  transaction:fn=>{
+    const transaction=db.transaction(fn);
+    const deferred=(...args)=>transaction(...args);
+    deferred.immediate=(...args)=>{console.log('ready');return transaction.immediate(...args);};
+    return deferred;
+  },
+  query:sql=>({get:(...args)=>{const row=db.query(sql).get(...args);console.log('ready');return row;}}),
+}),getSessionStore:()=>({getOrCreateManualSession:()=> 'manual',storeObservation:(_s,p,o)=>{const r=db.query('INSERT INTO observations (title, project, metadata) VALUES (?,?,?)').run(o.title,p,o.metadata);return {id:Number(r.lastInsertRowid),createdAtEpoch:0};}}),getCloudSync:()=>null,getChromaSync:()=>null};
+const result=saveMemory(manager,'p',{text:'note',metadata:{sourceFingerprint:'shared-race-fingerprint'}}); console.log(JSON.stringify(result)); db.close();`);
+    db.exec('BEGIN IMMEDIATE');
+    const existing = db.query('INSERT INTO observations (title, project, metadata) VALUES (?, ?, ?)')
+      .run('existing note', 'p', JSON.stringify({sourceFingerprint:'shared-race-fingerprint'}));
+    // saveMemory reads the redaction settings; give the child its own data dir
+    // with a settings file, so it never creates one in the real home (and
+    // never prints that it did) on a fresh machine such as CI.
+    writeFileSync(path.join(root, 'settings.json'), '{}');
+    const child = Bun.spawn([process.execPath, worker], {
+      stdout: 'pipe', stderr: 'pipe', env: { ...process.env, CLAUDE_MEM_DATA_DIR: root },
+    });
+    let committed = false;
+    try {
+      const reader = child.stdout.getReader();
+      const first = await reader.read();
+      expect(new TextDecoder().decode(first.value)).toContain('ready');
+      db.exec('COMMIT'); committed = true;
+      let output = '';
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        output += new TextDecoder().decode(chunk.value);
+      }
+      expect(await new Response(child.stderr).text()).toBe('');
+      expect(await child.exited).toBe(0);
+      expect(output).toContain('"duplicate":true');
+      expect(output).toContain(`"id":${existing.lastInsertRowid}`);
+      expect((db.query('SELECT COUNT(*) AS n FROM observations').get() as {n: number}).n).toBe(1);
+    } finally {
+      if (!committed) db.exec('ROLLBACK');
+      child.kill();
+      await child.exited;
+      db.close();
+    }
   });
 });

@@ -4,6 +4,8 @@ export interface NormalizedHookInput {
   platform?: string;   
   prompt?: string;
   toolName?: string;
+  /** Exact host tool name before normalization, retained for configured exclusions. */
+  nativeToolName?: string;
   toolInput?: unknown;
   toolResponse?: unknown;
   /**
@@ -15,6 +17,8 @@ export interface NormalizedHookInput {
    */
   toolUseId?: string;
   transcriptPath?: string;
+  /** Claude Code SubagentStop only: the finished subagent's own transcript (agent_transcript_path). */
+  agentTranscriptPath?: string;
   lastAssistantMessage?: string;
   reason?: string;
   turnId?: string;
@@ -22,7 +26,20 @@ export interface NormalizedHookInput {
   stopHookActive?: boolean;
   permissionMode?: string;
   model?: string;
-  sessionSource?: 'startup' | 'resume' | 'clear' | 'compact';
+  sessionSource?: 'startup' | 'resume' | 'clear' | 'compact' | 'fork';
+  /**
+   * This prompt is the first since the agent's context was emptied. Set by the
+   * handler that noticed it, so saved rules the session had are sent again.
+   * A session-start event says the same with `sessionSource`.
+   */
+  contextRestarted?: boolean;
+  /**
+   * Claude Code SessionStart only: the file claude-mem's session-start card
+   * will read the terminal banner from (src/shared/session-start-card-slot.ts).
+   * Set when the card can draw; the context hook then writes the banner there
+   * and sends a one-line systemMessage.
+   */
+  sessionStartCardFile?: string;
   /** Raw hook event name from the payload (e.g. Kimi binds both Stop and PreCompact to the same internal event — handlers use this to tell them apart). */
   hookEventName?: string;
   filePath?: string;
@@ -43,6 +60,14 @@ export interface NormalizedHookInput {
    */
   submittedPrompt?: string | null;
   agentType?: string;    
+  /**
+   * When the event happened at its source. Unset for a live hook: it happened
+   * now, and the handler stamps the hook's clock. The transcript watcher sets
+   * the line's own timestamp, or null when the line carries none. Lets the
+   * worker tell new work in a deleted session from content that predates the
+   * deletion (SessionStore.isBeforeSessionDeletion).
+   */
+  eventOccurredAtEpochMs?: number | null;
 }
 
 export interface HookResult {
@@ -50,10 +75,11 @@ export interface HookResult {
   suppressOutput?: boolean;
   hookSpecificOutput?: {
     hookEventName: string;
-    additionalContext: string;
+    additionalContext?: string;
     permissionDecision?: 'allow' | 'deny';
     permissionDecisionReason?: string;
     updatedInput?: Record<string, unknown>;
+    updatedToolOutput?: unknown;
   };
   systemMessage?: string;
   decision?: 'block' | 'approve';

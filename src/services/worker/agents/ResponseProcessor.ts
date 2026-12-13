@@ -1,45 +1,70 @@
 
 import { logger } from '../../../utils/logger.js';
 import { hasStorableTitle } from '../../sqlite/observations/store.js';
-import { parseAgentXml, type ParsedObservation, type ParsedSummary } from '../../../sdk/parser.js';
+import { hasUnfinishedObservationBlock, parseAgentXml, type ParsedObservation, type ParsedSummary } from '../../../sdk/parser.js';
 import {
   classifyObserverOutput,
+  isAnthropicVerificationHoldObserverOutput,
   isAuthFailureObserverOutput,
   isContextOverflowObserverOutput,
   isOrgDisabledSubscriptionObserverOutput,
   isQuotaLimitedObserverOutput,
+  isRateLimitedObserverOutput,
   isTransportFailureObserverOutput,
   previewOutput,
 } from '../../../sdk/output-classifier.js';
 import { updateCursorContextForProject } from '../../integrations/CursorHooksInstaller.js';
+import { updateGrokContextForProject } from '../../integrations/GrokBuildRules.js';
 import { notifyTelegram } from '../../integrations/TelegramNotifier.js';
+import { notifyNotion } from '../../integrations/NotionExporter.js';
+import { notifyHindsight } from '../../integrations/HindsightExporter.js';
 import { notifyGrokBotAwareness } from '../../integrations/GrokBotAwarenessPusher.js';
 import { notifyGrokBotBrainbeat } from '../../integrations/GrokBotBrainbeat.js';
 import { notifyGrokBotIndex } from '../../integrations/GrokBotIndexWriter.js';
 import { updateFolderClaudeMdFiles } from '../../../utils/claude-md-utils.js';
 import { getWorkerPort } from '../../../shared/worker-utils.js';
 import { recordObserverFailure, recordObserverSuccess } from '../../../shared/observer-health.js';
-import { clearQuotaCooldown, routeAroundUnservableProviderIfLoaded } from '../../../shared/quota-cooldown.js';
+import {
+  clearQuotaCooldown,
+  routeAroundUnservableProviderIfLoaded,
+  syncObserverHealthQuotaCooldown,
+} from '../../../shared/quota-cooldown.js';
 import { recycleObserverConversation } from '../session/recycle-conversation.js';
+import { OBSERVER_TEXT_RATE_LIMIT_ABORT_REASON } from '../session/abort-reason.js';
 import { clearRejectedOutput, recordRejectedOutput } from '../session/OutputRecovery.js';
+import { isClaimedBatchOutOfPaidSends } from '../paid-send-budget.js';
 import { SettingsDefaultsManager } from '../../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../../shared/paths.js';
-import type { ActiveSession, PendingMessage } from '../../worker-types.js';
+import { sessionObserverProfileKey } from '../../../shared/observer-account.js';
+import type { ActiveSession, PendingMessage, PendingMessageWithId } from '../../worker-types.js';
 import type { DatabaseManager } from '../DatabaseManager.js';
 import type { SessionManager } from '../SessionManager.js';
 import type { WorkerRef, StorageResult } from './types.js';
 import { broadcastObservation, broadcastSummary } from './ObservationBroadcaster.js';
 import { telemetryBuffer } from '../../telemetry/buffer.js';
+import { logChromaWriteFailure } from '../search/errors.js';
+import { linkAttachmentRefs, type ResponseMediaContext } from '../../media/inference.js';
+import { observationMediaFromMetadata } from '../../media/feed.js';
+import { captureOnlyLinkWrites, hasWaitingCaptureOnlyEvents, skippedTurnCaptureOnlyLinkWrites, withWaitingCaptureOnlyLinkWrites, writeMediaEventResults, writeObservationMediaLinks, type MediaLinkageWriteResult, type ObservationLinkWrite } from '../../media/linkage.js';
+import { deriveLineAnchors, lineAnchorsForObservation, withLineAnchors, type LineAnchor } from '../../../shared/line-anchors.js';
+import {
+  projectToolErrorQualification,
+  summarizeBatchToolErrorQualification,
+  withToolErrorQualification,
+} from '../../../shared/tool-error-qualification.js';
+import { normalizePlatformSource } from '../../../shared/platform-source.js';
+import { hasSummaryProgress } from './summary-content.js';
+import type { Database } from 'bun:sqlite';
 
-type ObservationFileEvidenceMessage = Pick<PendingMessage, 'type' | 'tool_name' | 'tool_input'>;
+type ObservationFileEvidenceMessage = Pick<PendingMessage, 'type' | 'tool_name' | 'tool_input' | 'tool_response'>;
 
 export interface ObservationFileEvidence {
   files_read: string[];
   files_modified: string[];
 }
 
-const READ_TOOL_NAMES = new Set(['Read']);
-const WRITE_TOOL_NAMES = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'write_file']);
+const READ_TOOL_NAMES = new Set(['Read', 'read_file', 'view_file']);
+const WRITE_TOOL_NAMES = new Set(['Edit', 'MultiEdit', 'Write', 'NotebookEdit', 'write_file', 'edit_file']);
 const PATCH_TOOL_NAMES = new Set(['apply_patch']);
 
 export function extractObservationFileEvidence(messages: ReadonlyArray<ObservationFileEvidenceMessage>): ObservationFileEvidence {
@@ -55,6 +80,13 @@ export function extractObservationFileEvidence(messages: ReadonlyArray<Observati
 
     const toolName = typeof message.tool_name === 'string' ? message.tool_name : '';
     if (!toolName) {
+      continue;
+    }
+
+    // A denied, failed or timed-out call changed nothing, so the paths in its
+    // input are not evidence of a read or an edit. Cursor's postToolUseFailure
+    // reports failures this way (#5371).
+    if (toolResponseIndicatesError(message.tool_response)) {
       continue;
     }
 
@@ -81,6 +113,66 @@ export function extractObservationFileEvidence(messages: ReadonlyArray<Observati
     files_read: filesRead,
     files_modified: filesModified,
   };
+}
+
+/**
+ * True when a tool response is marked as an error rather than a result.
+ * Pending messages store tool_response as text (ingest JSON.stringify()s it),
+ * so a JSON-string response is parsed the same way tool_input is.
+ */
+function toolResponseIndicatesError(toolResponse: unknown): boolean {
+  const record = maybeParseObject(toolResponse);
+  return record !== null && (record.is_error === true || record.isError === true);
+}
+
+/**
+ * Build the `observations.metadata` JSON string for one stored observation by
+ * merging optional line anchors with privacy-safe tool-error qualification from
+ * the claimed batch (set only when every tool call in the batch failed).
+ * Returns null when neither is present.
+ */
+export function deriveObservationMetadata(
+  observation: { files_read?: readonly string[]; files_modified?: readonly string[] },
+  lineAnchors: ReadonlyArray<LineAnchor>,
+  claimedMessages: ReadonlyArray<Pick<PendingMessage, 'type' | 'tool_response'>>,
+  batchError: ReturnType<typeof summarizeBatchToolErrorQualification> = summarizeBatchToolErrorQualification(claimedMessages),
+): string | null {
+  const anchors = lineAnchorsForObservation(observation, lineAnchors);
+  let metadata = anchors.length > 0 ? withLineAnchors(null, anchors) : null;
+  if (batchError.hasToolError) {
+    metadata = withToolErrorQualification(metadata, {
+      isError: batchError.hasToolError,
+      validationIssueCount: batchError.validationIssueCount,
+    });
+  }
+  return metadata;
+}
+
+/**
+ * Line anchors (#4943), opt-in with CLAUDE_MEM_LINE_ANCHORS_ENABLED: where in
+ * each file the batch's successful Edit, MultiEdit and targeted Read calls
+ * landed (src/shared/line-anchors.ts). Claude Code sessions only: other hosts'
+ * adapters rename their own tools to these names. Off, no source file is
+ * read. Runs outside the storage transaction, and a failure stores the batch
+ * without anchors: it must never fail or retry a batch.
+ */
+function captureLineAnchors(
+  messages: ReadonlyArray<PendingMessage>,
+  sessionDbId: number,
+  platformSource: string | undefined,
+): LineAnchor[] {
+  try {
+    if (SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_LINE_ANCHORS_ENABLED !== 'true') return [];
+    if (normalizePlatformSource(platformSource) !== 'claude') return [];
+    // A denied or failed call changed nothing, as with file evidence above.
+    return deriveLineAnchors(messages.filter(message => !toolResponseIndicatesError(message.tool_response)));
+  } catch (error) {
+    logger.debug('DB', 'Line anchors skipped for this batch', {
+      sessionId: sessionDbId,
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return [];
+  }
 }
 
 function pushUnique(seen: Set<string>, output: string[], filePath: string): void {
@@ -129,6 +221,9 @@ function extractPathsFromToolInput(
   }
 
   const paths: string[] = [];
+  // A read's canonical `file_path` wins over a conflicting `path` (Kimi and
+  // OpenClaw send both), so reads never take `path`. agy's `Path` argument is
+  // mapped to `file_path` by its adapter (normalizeAgyToolInput).
   const directFields = mode === 'read'
     ? ['file_path', 'filePath', 'notebook_path', 'notebookPath', 'filePaths']
     : ['file_path', 'filePath', 'notebook_path', 'notebookPath', 'path', 'filePaths'];
@@ -214,26 +309,52 @@ function extractPatchPaths(toolInput: unknown): string[] {
 
 function parsePatchFiles(patch: string): string[] {
   const files: string[] = [];
+  let customPatch = false;
+  let oldLines = 0;
+  let newLines = 0;
   for (const line of patch.split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (trimmed.startsWith('*** Update File: ')) {
-      files.push(trimmed.replace('*** Update File: ', '').trim());
+    // Unified hunks can contain header-shaped context and +/- content. Count
+    // their lines so a later file header is still recognized without treating
+    // an added "++ b/path" line as another modified file.
+    // A `diff --git` line always starts a new file, so overstated hunk counts
+    // from a model-written diff cannot swallow the next file's headers.
+    if (line.startsWith('diff --git ')) {
+      oldLines = 0;
+      newLines = 0;
+    }
+    if (oldLines > 0 || newLines > 0) {
+      // An empty line is a context line whose single leading space was
+      // stripped by an editor or model.
+      const context = line === '' || line.startsWith(' ');
+      if (context || line.startsWith('-')) oldLines--;
+      if (context || line.startsWith('+')) newLines--;
       continue;
     }
-    if (trimmed.startsWith('*** Add File: ')) {
-      files.push(trimmed.replace('*** Add File: ', '').trim());
+    if (line === '*** Begin Patch') {
+      customPatch = true;
       continue;
     }
-    if (trimmed.startsWith('*** Delete File: ')) {
-      files.push(trimmed.replace('*** Delete File: ', '').trim());
+    const customHeader = line.match(/^\*\*\* (?:Update File|Add File|Delete File|Move to): (.+)$/);
+    if (customHeader) {
+      customPatch = true;
+      files.push(customHeader[1].trim());
       continue;
     }
-    if (trimmed.startsWith('*** Move to: ')) {
-      files.push(trimmed.replace('*** Move to: ', '').trim());
+    if (line === '*** End Patch') {
+      customPatch = false;
       continue;
     }
-    if (trimmed.startsWith('+++ ')) {
-      const filePath = trimmed.replace('+++ ', '').replace(/^b\//, '').trim();
+    // Custom patch body lines use a leading space, + or -. Their file
+    // directives start in column zero; +++ is never a header in this format.
+    if (customPatch) continue;
+    const hunk = line.match(/^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@/);
+    if (hunk) {
+      oldLines = Number(hunk[1] ?? 1);
+      newLines = Number(hunk[2] ?? 1);
+      continue;
+    }
+    if (line.startsWith('+++ ')) {
+      const filePath = line.slice(4).replace(/^b\//, '').trim();
       if (filePath && filePath !== '/dev/null') {
         files.push(filePath);
       }
@@ -275,15 +396,251 @@ export interface ResponseContext {
   promptNumber: number;
   pendingAgentId: string | null;
   pendingAgentType: string | null;
+  /**
+   * The turn's source events and its request label -> (event_key,
+   * attachment_id, event_label) map, frozen when the request was sent. Batch
+   * labels resolve through this, never through mutable session state.
+   */
+  media?: ResponseMediaContext;
 }
 
-export function snapshotResponseContext(session: ActiveSession): ResponseContext {
+export function snapshotResponseContext(session: ActiveSession, media?: ResponseMediaContext): ResponseContext {
   return {
     project: session.project,
     promptNumber: session.lastPromptNumber,
     pendingAgentId: session.pendingAgentId ?? null,
     pendingAgentType: session.pendingAgentType ?? null,
+    ...(media ? { media } : {}),
   };
+}
+
+/**
+ * The durable media source events this reply answers. `attributed` events get
+ * this reply's observation rows: the frozen turn events when the request
+ * recorded them, otherwise every claimed event (a provider that never sends
+ * images still records the text outcome). `unattributed` are other claimed
+ * events confirmed with this batch; they get a result but no observation rows.
+ */
+interface TurnMediaEventKeys { attributed: string[]; unattributed: string[] }
+
+function claimedMessagesFor(session: ActiveSession, sessionManager: SessionManager): PendingMessageWithId[] {
+  if (session.transientMessageSource) return session.transientMessageSource.getClaimedMessages();
+  return typeof sessionManager.getClaimedMessages === 'function' ? sessionManager.getClaimedMessages(session.sessionDbId) : [];
+}
+
+async function confirmClaimedFor(session: ActiveSession, sessionManager: SessionManager): Promise<void> {
+  if (session.transientMessageSource) {
+    session.transientMessageSource.confirmClaimedMessages();
+    return;
+  }
+  await sessionManager.confirmClaimedMessages(session.sessionDbId);
+}
+
+async function resetProcessingFor(session: ActiveSession, sessionManager: SessionManager): Promise<void> {
+  if (session.transientMessageSource) {
+    session.transientMessageSource.resetProcessingToPending();
+    return;
+  }
+  await sessionManager.resetProcessingToPending(session.sessionDbId);
+}
+
+function turnMediaEventKeys(context: ResponseContext, session: ActiveSession, sessionManager: SessionManager): TurnMediaEventKeys {
+  const claimed = [...new Set(claimedMessagesFor(session, sessionManager)
+    .map(message => message.mediaEventKey)
+    .filter((key): key is string => typeof key === 'string' && key.length > 0))];
+  if (!context.media) return { attributed: claimed, unattributed: [] };
+  const attributed = context.media.events.map(event => event.eventKey);
+  return { attributed, unattributed: claimed.filter(key => !attributed.includes(key)) };
+}
+
+function hasMediaEvents(keys: TurnMediaEventKeys): boolean {
+  return keys.attributed.length > 0 || keys.unattributed.length > 0;
+}
+
+/** A SQLite/media error code for logs; never the message, which can carry data. */
+function errorCode(error: unknown): string {
+  const code = (error as { code?: unknown } | null)?.code;
+  return typeof code === 'string' && /^[A-Za-z0-9_]{1,64}$/.test(code) ? code : 'storage_unavailable';
+}
+
+/**
+ * Record a confirmed-without-storage outcome (skip, dropped batch) on the
+ * turn's source events before the batch is confirmed, and hand the turn's
+ * images on within its prompt (capture-only linkage, a turn that stored no
+ * observation). An outcome-write failure propagates to the caller; terminal
+ * answered batches report the durability gap and still settle their inference
+ * work. A failed link write only degrades the images to event-level.
+ */
+function recordSkippedMediaEvents(dbManager: DatabaseManager, keys: TurnMediaEventKeys, sessionDbId: number, promptNumber: number): void {
+  if (!hasMediaEvents(keys)) return;
+  const db = dbManager.getSessionStore().db;
+  const linkResult = db.transaction(() => {
+    writeMediaEventResults(db, [...keys.attributed, ...keys.unattributed], 'skipped', []);
+    if (keys.attributed.length === 0) return null;
+    return writeLinksInSavepoint(db, sessionDbId, () =>
+      skippedTurnCaptureOnlyLinkWrites(db, sessionDbId, promptNumber, keys.attributed));
+  })();
+  if (!linkResult) return;
+  logger.info('DB', 'Observation media linked capture-only (uninspected) from a turn that stored no observation', {
+    sessionId: sessionDbId,
+    changedRows: linkResult.changedNativeRows.length,
+    eventLevelRefs: linkResult.eventLevelRefs,
+  });
+  if (linkResult.changedNativeRows.length > 0) dbManager.getCloudSync()?.notify();
+}
+
+/**
+ * Release the quota breaker after the provider answered a turn. Codex clears
+ * its breaker in query using the admitted cooldown identity: an earlier
+ * response here must not erase a newer failure from a concurrent pool slot.
+ * A quota-fallback run proves its own credential works, not the spent primary one.
+ *
+ * Every clear restates the SessionStart notice from the settings in force now.
+ * Codex skips the clear here, so it restates the notice itself: otherwise a
+ * Claude hold mirrored before CLAUDE_MEM_PROVIDER was switched to codex keeps
+ * saying capture is paused while Codex is saving (#6372).
+ */
+function releaseQuotaBreaker(session: ActiveSession): void {
+  if (session.currentProvider === 'codex') {
+    syncObserverHealthQuotaCooldown();
+  } else if (session.currentProvider && !session.claudeAuthOverride) {
+    // #6996: undefined unless CLAUDE_MEM_OBSERVER_ACCOUNT=session.
+    const claudeProfile = sessionObserverProfileKey(session);
+    clearQuotaCooldown(session.currentProvider, {
+      ...(session.observerModel ? { sessionModel: session.observerModel } : {}),
+      ...(session.observerProvider ? { sessionProvider: session.observerProvider } : {}),
+      ...(claudeProfile ? { claudeProfile } : {}),
+    });
+  }
+}
+
+/** End an answered turn without a memory row, keeping its source and receipts. */
+async function confirmWithoutStorage(
+  session: ActiveSession,
+  context: ResponseContext,
+  dbManager: DatabaseManager,
+  sessionManager: SessionManager,
+  worker: WorkerRef | undefined,
+): Promise<void> {
+  session.lastSummaryStored = false;
+  try {
+    recordSkippedMediaEvents(dbManager, turnMediaEventKeys(context, session, sessionManager), session.sessionDbId, context.promptNumber);
+  } catch (error) {
+    // A DB failure cannot turn an answered batch into another paid request.
+    // Keep original media evidence; report the missing result/link separately.
+    logger.error('DB', 'Answered batch media outcome could not be saved; no inference replay', {
+      sessionId: session.sessionDbId, code: errorCode(error),
+    });
+  }
+  const toolUseIds = Array.from(new Set(
+    claimedMessagesFor(session, sessionManager)
+      .map(message => message.toolUseId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0)
+  ));
+  // A final answer with no memory still spent this batch's budget. Do not
+  // let a later hook/transcript delivery buy another send of the same event.
+  if (toolUseIds.length > 0) {
+    try {
+      dbManager.getSessionStore().markCommittedToolUses({
+        platformSource: session.platformSource,
+        contentSessionId: session.contentSessionId,
+        toolUseIds,
+      });
+    } catch (error) {
+      // The live buffer still remembers these tool IDs. Durability is degraded,
+      // not repaired by regenerating a response or persisting inference work.
+      logger.error('DB', 'Answered batch completion receipt could not be saved; no inference replay', {
+        sessionId: session.sessionDbId, code: errorCode(error),
+      });
+    }
+  }
+  session.pendingAgentId = null;
+  session.pendingAgentType = null;
+  await confirmClaimedFor(session, sessionManager);
+  session.earliestPendingTimestamp = null;
+  worker?.broadcastProcessingStatus?.();
+}
+
+/**
+ * Inside the storeObservations transaction. The durable event results are
+ * written in that outer transaction, with the observation rows. Only the
+ * manifest and junction writes run in a savepoint: if they fail, the
+ * observations and event results still commit, the images degrade to
+ * event-level/uninspected, and replay does not ask the model again.
+ */
+function commitTurnMediaLinkage(
+  db: Database,
+  stored: StorageResult,
+  storedLinks: string[][],
+  media: ResponseMediaContext | undefined,
+  keys: TurnMediaEventKeys,
+  sessionDbId: number,
+  promptNumber: number,
+): MediaLinkageWriteResult | null {
+  writeMediaEventResults(db, keys.attributed, stored.observationIds.length > 0 ? 'stored' : 'skipped', stored.observationIds);
+  writeMediaEventResults(db, keys.unattributed, 'skipped', []);
+  if (stored.observationIds.length === 0) {
+    // Capture-only linkage, a turn that stored no observation: its images go
+    // to the prompt's most recent observation, or wait for its next one.
+    if (keys.attributed.length === 0) return null;
+    return writeLinksInSavepoint(db, sessionDbId, () =>
+      skippedTurnCaptureOnlyLinkWrites(db, sessionDbId, promptNumber, keys.attributed));
+  }
+  const inserted = stored.insertedObservationIds ?? [];
+  return writeLinksInSavepoint(db, sessionDbId, () => withWaitingCaptureOnlyLinkWrites(
+    db, sessionDbId, promptNumber, stored.observationIds, inserted, turnLinkWrites(db, stored, storedLinks, media, keys)));
+}
+
+/** This turn's own links: capture-only when the request carried none of its images, else the model's labels. */
+function turnLinkWrites(
+  db: Database,
+  stored: StorageResult,
+  storedLinks: string[][],
+  media: ResponseMediaContext | undefined,
+  keys: TurnMediaEventKeys,
+): ObservationLinkWrite[] {
+  if (!media?.imagesDelivered) {
+    // Capture-only linkage (docs/media-contract-v1.md): the request carried
+    // none of the turn's images, so every stored observation links every
+    // retained image of the attributed events as uninspected.
+    if (keys.attributed.length === 0) return [];
+    return captureOnlyLinkWrites(db, keys.attributed, stored.observationIds, stored.insertedObservationIds ?? []);
+  }
+  const imageByRequestLabel = new Map(media.images.map(image => [image.requestLabel, image]));
+  const inserted = new Set(stored.insertedObservationIds ?? []);
+  const writes = new Map<number, ObservationLinkWrite>();
+  storedLinks.forEach((requestLabels, index) => {
+    const observationId = stored.observationIds[index];
+    if (observationId === undefined || requestLabels.length === 0) return;
+    const write = writes.get(observationId) ?? { observationId, insertedThisTurn: inserted.has(observationId), refs: [] };
+    for (const requestLabel of requestLabels) {
+      const image = imageByRequestLabel.get(requestLabel);
+      if (!image || write.refs.some(ref => ref.id === image.attachmentId)) continue;
+      write.refs.push({ id: image.attachmentId, label: image.eventLabel, inspection: 'inspected', eventKey: image.eventKey });
+    }
+    writes.set(observationId, write);
+  });
+  return [...writes.values()];
+}
+
+/** The manifest and junction writes in a savepoint of the storage transaction; a failure degrades the images to event-level. */
+function writeLinksInSavepoint(
+  db: Database,
+  sessionDbId: number,
+  buildWrites: () => ObservationLinkWrite[],
+): MediaLinkageWriteResult | null {
+  try {
+    return db.transaction(() => {
+      const writes = buildWrites();
+      return writes.length === 0 ? null : writeObservationMediaLinks(db, writes);
+    })();
+  } catch (error) {
+    logger.error('DB', 'Observation media links were not written; images stay event-level and uninspected', {
+      sessionId: sessionDbId,
+      code: errorCode(error),
+    });
+    return null;
+  }
 }
 
 /**
@@ -393,6 +750,14 @@ function clearDebtForAnsweredWork(session: ActiveSession): void {
   session.consecutiveUnattendedGatewayResumes = 0;
 }
 
+/** finish_reason values that mean the reply hit its output-token cap (OpenAI-style and Gemini). */
+export function isOutputCapFinishReason(finishReason: string | null | undefined): boolean {
+  const reason = (finishReason ?? '').trim().toLowerCase();
+  return reason === 'length' || reason === 'max_tokens';
+}
+
+export { hasUnfinishedObservationBlock } from '../../../sdk/parser.js';
+
 export async function processAgentResponse(
   text: string,
   session: ActiveSession,
@@ -424,6 +789,8 @@ export async function processAgentResponse(
     !!text &&
     (isContextOverflowObserverOutput(text) ||
       isQuotaLimitedObserverOutput(text) ||
+      isRateLimitedObserverOutput(text) ||
+      isAnthropicVerificationHoldObserverOutput(text) ||
       isAuthFailureObserverOutput(text) ||
       isTransportFailureObserverOutput(text));
 
@@ -462,7 +829,7 @@ export async function processAgentResponse(
         preview: previewOutput(text),
       });
 
-      await sessionManager.resetProcessingToPending(session.sessionDbId);
+      await resetProcessingFor(session, sessionManager);
       session.abortReason = 'quota:observer_text';
       try {
         session.abortController.abort();
@@ -473,12 +840,53 @@ export async function processAgentResponse(
       return null;
     }
 
+    // A 429 the CLI wrote as the reply (#5428). The provider never ran the
+    // batch, so confirming it would lose the work; it is a throttle, not a
+    // spent allowance, so it pauses under its own 'rate_limit' category and
+    // the runner books the short rate-limit window a thrown 429 gets.
+    if (isRateLimitedObserverOutput(text)) {
+      logger.warn('PARSER', `${agentName} returned a rate-limit reply — pausing generator and preserving queued batch`, {
+        sessionId: session.sessionDbId,
+        outputClass: 'prose',
+        preview: previewOutput(text),
+      });
+
+      await resetProcessingFor(session, sessionManager);
+      session.abortReason = OBSERVER_TEXT_RATE_LIMIT_ABORT_REASON;
+      try {
+        session.abortController.abort();
+      } catch {
+        // best-effort; AbortController.abort() should not throw in normal use.
+      }
+      worker?.broadcastProcessingStatus?.();
+      return null;
+    }
+
+    if (isAnthropicVerificationHoldObserverOutput(text)) {
+      await resetProcessingFor(session, sessionManager);
+      session.abortReason = 'auth:observer_verification_hold';
+      try {
+        session.abortController.abort();
+      } catch {
+        // best-effort; AbortController.abort() should not throw in normal use.
+      }
+      worker?.broadcastProcessingStatus?.();
+      worker?.recordAiInteraction?.({ success: false, error: 'unauthenticated', provider: providerName });
+      // Do not log the response preview: its verification URL contains an account identifier.
+      logger.error('PARSER', `${agentName} refused: Claude account verification is required; queued batch preserved`, {
+        sessionId: session.sessionDbId,
+        outputClass: 'prose',
+        remediation: 'anthropic_verification_portal',
+      });
+      return null;
+    }
+
     if (isAuthFailureObserverOutput(text)) {
       // An org that disabled subscription access is refused like a signed-out
       // observer, but /login cannot fix it (#4677): keep it apart so the
       // runner books the API-key / admin remedy instead.
       const orgDisabledSubscription = isOrgDisabledSubscriptionObserverOutput(text);
-      await sessionManager.resetProcessingToPending(session.sessionDbId);
+      await resetProcessingFor(session, sessionManager);
       session.abortReason = orgDisabledSubscription ? 'auth:observer_org_policy' : 'auth:observer_text';
       try {
         session.abortController.abort();
@@ -506,7 +914,7 @@ export async function processAgentResponse(
     // it here would turn a transient network fault into permanent data loss
     // (#3752).
     if (isTransportFailureObserverOutput(text)) {
-      await sessionManager.resetProcessingToPending(session.sessionDbId);
+      await resetProcessingFor(session, sessionManager);
       session.abortReason = 'transport:observer_text';
       try {
         session.abortController.abort();
@@ -535,7 +943,7 @@ export async function processAgentResponse(
     const replyDiagnostics = {
       // An HTTP reply cut off at the output-token cap reads as xml/prose here;
       // name it, so a truncation is not mistaken for a skip (#3868).
-      ...(finishReason ? { finishReason, truncated: finishReason === 'length' || finishReason === 'MAX_TOKENS' } : {}),
+      ...(finishReason ? { finishReason, truncated: isOutputCapFinishReason(finishReason) } : {}),
       // Only an idle turn has a shape worth naming: blank text, thinking or
       // tool_use blocks only, or no content blocks at all (#3454).
       ...(outputClass === 'idle' && emptyOutputReason ? { emptyOutputReason } : {}),
@@ -546,17 +954,19 @@ export async function processAgentResponse(
     // confirming it lost the batch silently. It earns the batch one more try,
     // in a fresh generation (the reply stays out of the next request); a second
     // rejection of the same batch drops it with an error, so one stubborn batch
-    // can neither loop nor stall the queue behind it. An init reply has no
-    // batch, and is confirmed as before.
+    // can neither loop nor stall the queue behind it. An earlier send of the
+    // batch that ended without a reply counts too: with no paid send left there
+    // is no retry to ask for, and the failure is reported now. An init reply has
+    // no batch, and is confirmed as before.
     const answersQueuedWork = session.lastGeneratorSource !== 'init' && session.claimedMessageIds.length > 0;
-    if (answersQueuedWork && recordRejectedOutput(session) === 'retry') {
+    if (answersQueuedWork && recordRejectedOutput(session) === 'retry' && !isClaimedBatchOutOfPaidSends(session)) {
       logger.warn('PARSER', `${agentName} returned non-XML ${outputClass} response — asking for the queued batch again in a fresh generation`, {
         sessionId: session.sessionDbId,
         outputClass,
         preview,
         ...replyDiagnostics,
       });
-      await sessionManager.resetProcessingToPending(session.sessionDbId);
+      await resetProcessingFor(session, sessionManager);
       session.abortReason = `output_retry:${outputClass}`;
       try {
         session.abortController.abort();
@@ -569,27 +979,28 @@ export async function processAgentResponse(
 
     if (answersQueuedWork) {
       clearRejectedOutput(session);
-      // A provider that answers the same batch twice without usable output is
-      // not serving it. When the fallback (by default the Anthropic plan) can
-      // take the work, hold the provider briefly and hand the batch there in a
-      // fresh generation instead of dropping it. Once there, the batch gets
-      // the same one retry; the fallback is never routed around itself.
-      const fallback = session.currentProvider
+      // A provider that gives no usable output for the same batch in two tries
+      // is not serving it. When the fallback (by default the Anthropic plan) can
+      // take the work, hold the provider briefly and send what comes next there.
+      // This batch does not go along: its paid-send budget covers every
+      // provider and is spent, so the generator's exit parks it. The fallback
+      // is never routed around itself.
+      const fallback = session.currentProvider && !session.isTransientRecovery
         ? routeAroundUnservableProviderIfLoaded(
           session.currentProvider,
-          `The observer answered a queued batch twice without observation XML (${outputClass})`,
+          `The observer gave no usable output for a queued batch in two tries (${outputClass})`,
           'unavailable',
           session.observerProfile,
         )
         : null;
       if (fallback !== null) {
-        logger.warn('PARSER', `${agentName} returned non-XML ${outputClass} response again for the same queued batch — handing it to the ${fallback} fallback`, {
+        logger.warn('PARSER', `${agentName} returned non-XML ${outputClass} response and the queued batch has no paid send left — not sending it again; new activity goes to the ${fallback} fallback`, {
           sessionId: session.sessionDbId,
           outputClass,
           preview,
           ...replyDiagnostics,
         });
-        await sessionManager.resetProcessingToPending(session.sessionDbId);
+        await resetProcessingFor(session, sessionManager);
         session.abortReason = `output_retry:${outputClass}`;
         try {
           session.abortController.abort();
@@ -599,13 +1010,14 @@ export async function processAgentResponse(
         worker?.broadcastProcessingStatus?.();
         return null;
       }
-      logger.error('PARSER', `${agentName} returned non-XML ${outputClass} response again for the same queued batch — dropping it`, {
+      logger.error('PARSER', `${agentName} returned non-XML ${outputClass} response and the queued batch has no try left — dropping it`, {
         sessionId: session.sessionDbId,
         outputClass,
         preview,
         ...replyDiagnostics,
       });
-      recordObserverFailure(providerName, `The observer answered a queued batch twice without observation XML (${outputClass}); the batch was dropped`);
+      recordObserverFailure(providerName, `The observer gave no usable output for a queued batch in two tries (${outputClass}); the batch was dropped`);
+      recordSkippedMediaEvents(dbManager, turnMediaEventKeys(context, session, sessionManager), session.sessionDbId, context.promptNumber);
     } else {
       logger.warn('PARSER', `${agentName} returned non-XML ${outputClass} response to a prompt with no queued batch`, {
         sessionId: session.sessionDbId,
@@ -615,7 +1027,7 @@ export async function processAgentResponse(
         consecutiveContextOverflows: session.consecutiveContextOverflows,
       });
     }
-    await sessionManager.confirmClaimedMessages(session.sessionDbId);
+    await confirmClaimedFor(session, sessionManager);
     session.earliestPendingTimestamp = null;
     return null;
   }
@@ -635,6 +1047,37 @@ export async function processAgentResponse(
     return null;
   }
 
+  // A parseable title/plan is an answered request, but not progress worth
+  // saving. Keep this out of the invalid-XML recovery path: that path retries
+  // and can route to another provider. Settle only this batch, even before a
+  // memory session ID arrives, so fresh work can continue without a new send.
+  if (parsed.summary && !parsed.summary.skipped && !hasSummaryProgress(text)) {
+    clearRejectedOutput(session);
+    clearDebtForAnsweredWork(session);
+    logger.warn('PARSER', 'Summary has no progress content; not storing or retrying the answered batch', {
+      sessionId: session.sessionDbId,
+      reason: 'missing_progress_content',
+      ...(finishReason ? { finishReason, truncated: isOutputCapFinishReason(finishReason) } : {}),
+    });
+    await confirmWithoutStorage(session, context, dbManager, sessionManager, worker);
+    return null;
+  }
+
+  // A reply cut off at the output-token cap can still hold complete blocks.
+  // They are stored, but the unfinished tail is lost, so say so: hitting the
+  // cap is never silent. A provider that reports no finish reason (the Claude
+  // SDK path) still shows a cut reply as an <observation> with no close.
+  const hasUnfinishedBlock = hasUnfinishedObservationBlock(text);
+  if (isOutputCapFinishReason(finishReason) || hasUnfinishedBlock) {
+    logger.error('PARSER', `${agentName} reply was cut off; storing its complete blocks, the unfinished tail is lost. Raise CLAUDE_MEM_OBSERVER_MAX_OUTPUT_TOKENS if this repeats`, {
+      sessionId: session.sessionDbId,
+      finishReason,
+      completeObservations: parsed.observations.length,
+      hasUnfinishedObservationBlock: hasUnfinishedBlock,
+      hasSummary: parsed.summary !== null,
+    });
+  }
+
   // Valid parse — clear the invalid-output counter so transient misses don't
   // accumulate toward a respawn across a healthy session, and clear the overflow
   // counter so recycles only ever trip on *consecutive* failures (not on an
@@ -647,10 +1090,8 @@ export async function processAgentResponse(
     // memory session id: confirm it now. Resetting it to pending re-asked the
     // same batch, for the same final answer, until the id appeared.
     if (parsed.summary?.skipped) {
-      session.lastSummaryStored = false;
-      await sessionManager.confirmClaimedMessages(session.sessionDbId);
-      session.earliestPendingTimestamp = null;
-      worker?.broadcastProcessingStatus?.();
+      await confirmWithoutStorage(session, context, dbManager, sessionManager, worker);
+      releaseQuotaBreaker(session);
       return null;
     }
     logger.warn('SDK', 'memorySessionId not yet captured; deferring storage until next round', {
@@ -659,12 +1100,17 @@ export async function processAgentResponse(
     // Reset any claimed-but-undelivered messages back to pending so they don't
     // count as "in progress" and trigger a respawn loop while we wait for the
     // memory session id to appear. The next generator pass will re-claim them.
-    await sessionManager.resetProcessingToPending(session.sessionDbId);
+    await resetProcessingFor(session, sessionManager);
     return null;
   }
 
   const { observations, summary } = parsed;
-  const claimedMessages = sessionManager.getClaimedMessages(session.sessionDbId);
+  const claimedMessages = claimedMessagesFor(session, sessionManager);
+  const claimedToolUseIds = Array.from(new Set(
+    claimedMessages
+      .map(message => message.toolUseId)
+      .filter((id): id is string => typeof id === 'string' && id.length > 0)
+  ));
   const fileEvidence = extractObservationFileEvidence(claimedMessages);
   const sanitizedObservations = sanitizeObservationFiles(observations, fileEvidence);
   // Include claimed-message file evidence even for summary-only responses
@@ -697,22 +1143,47 @@ export async function processAgentResponse(
   // parsed observations with stored ids by position (Chroma sync, SSE, alerts,
   // the brainbeat webhook). Drop them here so one list feeds both sides: a
   // skipped row in the middle would shift every later id onto the wrong one.
-  const storableObservations = sanitizedObservations.filter(obs => hasStorableTitle(obs.title));
+  // Attachment refs are resolved against the labels frozen when the request
+  // was sent, and only when that accepted request carried the pixels. A
+  // text-only turn or fallback gets capture-only links instead, and a turn
+  // that stores nothing hands its images on within its prompt.
+  const mediaEventKeys = turnMediaEventKeys(context, session, sessionManager);
+  const attachmentLinkage = context.media?.imagesDelivered
+    ? linkAttachmentRefs(sanitizedObservations, context.media.images.map(image => ({ label: image.requestLabel, event: image.eventOrdinal })))
+    : null;
+  const storableEntries = sanitizedObservations
+    .map((obs, index) => ({ obs, requestLabels: attachmentLinkage?.observations[index]?.refs ?? [] }))
+    .filter(entry => hasStorableTitle(entry.obs.title));
+  const storableObservations = storableEntries.map(entry => entry.obs);
   if (storableObservations.length < sanitizedObservations.length) {
     logger.debug('DB', 'Dropped observations without a title before storage', {
       sessionId: session.sessionDbId,
       dropped: sanitizedObservations.length - storableObservations.length,
     });
   }
-  const labeledObservations = storableObservations.map(obs => ({
-    ...obs,
-    agent_type: context.pendingAgentType,
-    agent_id: context.pendingAgentId
-  }));
+  // Line anchors (#4943): an observation without any gets no metadata key,
+  // so with the setting off (the default) every row is stored as before. A
+  // batch that stores no observation reads no file for them.
+  const lineAnchors = storableObservations.length > 0
+    ? captureLineAnchors(claimedMessages, session.sessionDbId, session.platformSource)
+    : [];
+  // Summarize the batch once: every stored observation shares the same tool-error
+  // qualification, and re-parsing each tool_response per observation is wasted work.
+  const batchError = summarizeBatchToolErrorQualification(claimedMessages);
+  const labeledObservations = storableObservations.map(({ attachments: _attachmentLabels, ...obs }) => {
+    const metadata = deriveObservationMetadata(obs, lineAnchors, claimedMessages, batchError);
+    return {
+      ...obs,
+      agent_type: context.pendingAgentType,
+      agent_id: context.pendingAgentId,
+      ...(metadata !== null ? { metadata } : {}),
+    };
+  });
 
   let result: ReturnType<typeof sessionStore.storeObservations>;
+  let mediaLinkResult: MediaLinkageWriteResult | null = null;
   try {
-    result = sessionStore.storeObservations(
+    const storeTurn = () => sessionStore.storeObservations(
       registeredMemorySessionId,
       context.project,
       labeledObservations,
@@ -720,8 +1191,34 @@ export async function processAgentResponse(
       context.promptNumber,
       discoveryTokens,
       originalTimestamp ?? undefined,
-      modelId
+      modelId,
+      {
+        // A cut-off reply is terminal too: the lost tail is logged above, and
+        // replaying its tool uses after a restart would be unrequested spend.
+        committedToolUses: claimedToolUseIds.length > 0
+          ? { platformSource: session.platformSource, contentSessionId: session.contentSessionId, toolUseIds: claimedToolUseIds }
+          : undefined,
+      }
     );
+    // Events a skipped turn of this prompt left waiting link to this turn's
+    // observations even when the turn has no images of its own.
+    const linksMedia = hasMediaEvents(mediaEventKeys)
+      || (labeledObservations.length > 0
+        && hasWaitingCaptureOnlyEvents(sessionStore.db, session.sessionDbId, context.promptNumber));
+    if (!linksMedia) {
+      result = storeTurn();
+    } else {
+      // Observation rows, manifests, junctions and the durable event result
+      // commit together, before the RAM batch is confirmed below.
+      result = sessionStore.db.transaction(() => {
+        const stored = storeTurn();
+        mediaLinkResult = commitTurnMediaLinkage(
+          sessionStore.db, stored, storableEntries.map(entry => entry.requestLabels),
+          context.media, mediaEventKeys, session.sessionDbId, context.promptNumber,
+        );
+        return stored;
+      })();
+    }
   } finally {
     session.pendingAgentId = null;
     session.pendingAgentType = null;
@@ -731,11 +1228,37 @@ export async function processAgentResponse(
     sessionId: session.sessionDbId,
     memorySessionId: registeredMemorySessionId
   });
+  if (attachmentLinkage) {
+    // Reason codes and counts only, never label text from model output.
+    const rejectionCounts: Record<string, number> = {};
+    for (const observation of attachmentLinkage.observations) {
+      for (const rejection of observation.rejected) rejectionCounts[rejection.reason] = (rejectionCounts[rejection.reason] ?? 0) + 1;
+    }
+    const linkResult = mediaLinkResult as MediaLinkageWriteResult | null;
+    logger.info('DB', 'Observation media linked', {
+      sessionId: session.sessionDbId,
+      images: context.media?.images.length ?? 0,
+      unassigned: attachmentLinkage.unassigned.length,
+      rejected: rejectionCounts,
+      changedRows: linkResult?.changedNativeRows.length ?? 0,
+      eventLevelRefs: linkResult?.eventLevelRefs ?? 0,
+    });
+  } else if (mediaLinkResult) {
+    const linkResult = mediaLinkResult as MediaLinkageWriteResult;
+    logger.info('DB', 'Observation media linked capture-only (uninspected)', {
+      sessionId: session.sessionDbId,
+      changedRows: linkResult.changedNativeRows.length,
+      eventLevelRefs: linkResult.eventLevelRefs,
+    });
+  }
+  if ((mediaLinkResult as MediaLinkageWriteResult | null)?.changedNativeRows.length) {
+    dbManager.getCloudSync()?.notify();
+  }
 
   // Storage is the irreversible step: confirm the batch at once, before the
   // telemetry and integration side effects below, so an exception in any of
   // them cannot replay an already-stored batch as duplicate observations.
-  await sessionManager.confirmClaimedMessages(session.sessionDbId);
+  await confirmClaimedFor(session, sessionManager);
   session.earliestPendingTimestamp = null;
   worker?.broadcastProcessingStatus?.();
 
@@ -755,21 +1278,17 @@ export async function processAgentResponse(
   // at the observation that now summarizes them. It has to happen here and not
   // at ingest — the observation did not exist yet, and neither did
   // memorySessionId. The batch's FIRST observation id owns the link (see
-  // linkToolUsesToObservation), and RECEIPT-JOIN.md documents that
+  // linkToolUsesToObservation), and docs/receipt-join.md documents that
   // observation_id is a pointer into the batch, not a 1:1 mapping; the reliable
-  // per-call join stays (content_session_id, tool_use_id).
+  // per-call join is (platform_source, content_session_id, tool_use_id).
   //
   // Never fatal: a failed link costs a back-reference, not an observation.
-  const claimedToolUseIds = Array.from(new Set(
-    claimedMessages
-      .map(message => message.toolUseId)
-      .filter((id): id is string => typeof id === 'string' && id.length > 0)
-  ));
   const linkObservationId = firstStoredObservationId(result);
   if (claimedToolUseIds.length > 0 && linkObservationId !== undefined) {
     try {
       const linked = sessionStore.linkToolUsesToObservation({
         contentSessionId: session.contentSessionId,
+        platformSource: session.platformSource,
         toolUseIds: claimedToolUseIds,
         observationId: linkObservationId,
         memorySessionId: registeredMemorySessionId,
@@ -788,14 +1307,15 @@ export async function processAgentResponse(
   // A store that wrote memory proves the observer pipeline works end-to-end — clear
   // the failure streak in the observer-health ledger, and release any quota
   // breaker so a re-probe that succeeds restores full speed at once rather
-  // than waiting out the remaining cooldown (#3634). Codex clears its breaker
-  // in query using the admitted cooldown identity: storing an earlier response
-  // here must not erase a newer failure from a concurrent pool slot.
+  // than waiting out the remaining cooldown (#3634). A valid <skip_summary/>
+  // writes no memory but still proves the provider is serving, so it releases
+  // the breaker too; without that a probe session that only skips re-probes
+  // forever (#6322).
   if (result.observationIds.length > 0 || result.summaryId !== null) {
     recordObserverSuccess();
-    if (session.currentProvider && session.currentProvider !== 'codex') {
-      clearQuotaCooldown(session.currentProvider);
-    }
+    releaseQuotaBreaker(session);
+  } else if (parsed.summary?.skipped) {
+    releaseQuotaBreaker(session);
   }
 
   // Telemetry: counts, enums, and REAL usage only (lastUsage is never an
@@ -892,6 +1412,26 @@ export async function processAgentResponse(
     project: context.project,
   });
 
+  // Optional Notion export (off unless CLAUDE_MEM_NOTION_ENABLED). Queues and
+  // returns; the upserts run in the background and never fail capture.
+  notifyNotion({
+    observations: fresh.observations,
+    observationIds: fresh.observationIds,
+    project: context.project,
+    memorySessionId: registeredMemorySessionId,
+    createdAtEpoch: result.createdAtEpoch,
+  });
+
+  // Optional Hindsight export (off unless CLAUDE_MEM_HINDSIGHT_ENABLED). Queues
+  // and returns; the retains run in the background and never fail capture.
+  notifyHindsight({
+    observations: fresh.observations,
+    observationIds: fresh.observationIds,
+    project: context.project,
+    memorySessionId: registeredMemorySessionId,
+    createdAtEpoch: result.createdAtEpoch,
+  });
+
   // Growing Grok Bot INDEX: any new observation (any project) can fill a
   // thin seat diary via the house fallback, so refresh all mapped seats.
   notifyGrokBotIndex();
@@ -905,6 +1445,7 @@ export async function processAgentResponse(
     worker,
     agentName,
     registeredMemorySessionId,
+    new Set((mediaLinkResult as MediaLinkageWriteResult | null)?.changedNativeRows ?? []),
     projectRoot
   );
 
@@ -921,7 +1462,9 @@ export async function processAgentResponse(
   );
 
   if (result.summaryId) {
-    sessionManager.deliverRequestedSessionWrapup?.(session.sessionDbId);
+    if (!session.isTransientRecovery) {
+      sessionManager.deliverRequestedSessionWrapup?.(session.sessionDbId);
+    }
   }
   return result;
 }
@@ -1019,7 +1562,7 @@ function freshlyStoredObservations<T>(
 }
 
 async function syncAndBroadcastObservations(
-  observations: ParsedObservation[],
+  observations: Array<ParsedObservation & { metadata?: string }>,
   result: StorageResult,
   session: ActiveSession,
   context: ResponseContext,
@@ -1027,6 +1570,8 @@ async function syncAndBroadcastObservations(
   worker: WorkerRef | undefined,
   agentName: string,
   memorySessionId: string,
+  /** Rows whose manifest this turn's linkage changed. */
+  mediaLinkedObservationIds: ReadonlySet<number>,
   projectRoot?: string
 ): Promise<void> {
   if (!memorySessionId) {
@@ -1074,7 +1619,7 @@ async function syncAndBroadcastObservations(
         title: obs.title || '(untitled)'
       });
     }).catch((error) => {
-      logger.error('CHROMA', `${agentName} chroma sync failed, continuing without vector search`, {
+      logChromaWriteFailure('CHROMA', `${agentName} chroma sync failed, continuing without vector search`, {
         obsId,
         type: obs.type,
         title: obs.title || '(untitled)'
@@ -1083,6 +1628,19 @@ async function syncAndBroadcastObservations(
 
     dbManager.getCloudSync()?.notify();
 
+    // Media refs come from the committed row, so SSE carries exactly what the
+    // paged and by-id feeds serialize. A row can hold a manifest when this
+    // turn delivered pixels, when this turn's capture-only linkage wrote one,
+    // or when the turn reused an earlier stored row, which may already have
+    // images; any other newly inserted row cannot, so it skips the read.
+    const reusedStoredRow = result.insertedObservationIds !== undefined && !result.insertedObservationIds.includes(obsId);
+    const media = context.media?.imagesDelivered || mediaLinkedObservationIds.has(obsId) || reusedStoredRow
+      ? observationMediaFromMetadata(
+          (dbManager.getSessionStore().db.prepare('SELECT metadata FROM observations WHERE id = ?').get(obsId) as { metadata: unknown } | null)?.metadata,
+        )
+      : undefined;
+
+    const qualification = projectToolErrorQualification(obs.metadata);
     broadcastObservation(worker, {
       id: obsId,
       memory_session_id: memorySessionId,
@@ -1100,7 +1658,9 @@ async function syncAndBroadcastObservations(
       files_modified: JSON.stringify(obs.files_modified || []),
       project: context.project,
       prompt_number: context.promptNumber,
-      created_at_epoch: result.createdAtEpoch
+      created_at_epoch: result.createdAtEpoch,
+      ...qualification,
+      ...(media ? { media } : {}),
     });
   }
 
@@ -1119,7 +1679,6 @@ async function syncAndBroadcastObservations(
       updateFolderClaudeMdFiles(
         allFilePaths,
         context.project,
-        getWorkerPort(),
         projectRoot
       ).catch(error => {
         logger.warn('FOLDER_INDEX', 'CLAUDE.md update failed (non-critical)', { project: context.project }, error as Error);
@@ -1155,7 +1714,8 @@ async function syncAndBroadcastSummary(
     summaryForStore,
     context.promptNumber,
     result.createdAtEpoch,
-    session.platformSource
+    session.platformSource,
+    result.summaryUpdated === true
   ).then(() => {
     const chromaDuration = Date.now() - chromaStart;
     logger.debug('CHROMA', 'Summary synced', {
@@ -1164,7 +1724,7 @@ async function syncAndBroadcastSummary(
       request: summaryForStore.request || '(no request)'
     });
   }).catch((error) => {
-    logger.error('CHROMA', `${agentName} chroma sync failed, continuing without vector search`, {
+    logChromaWriteFailure('CHROMA', `${agentName} chroma sync failed, continuing without vector search`, {
       summaryId: result.summaryId,
       request: summaryForStore.request || '(no request)'
     }, error);
@@ -1189,5 +1749,8 @@ async function syncAndBroadcastSummary(
 
   updateCursorContextForProject(context.project).catch(error => {
     logger.warn('CURSOR', 'Context update failed (non-critical)', { project: context.project }, error as Error);
+  });
+  updateGrokContextForProject(context.project).catch(error => {
+    logger.warn('GROK_BUILD', 'Context update failed (non-critical)', { project: context.project }, error as Error);
   });
 }

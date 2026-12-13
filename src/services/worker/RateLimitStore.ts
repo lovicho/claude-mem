@@ -40,6 +40,7 @@
 import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import { logger } from '../../utils/logger.js';
+import type { ObserverQuotaReason } from '../../shared/observer-health.js';
 
 export type RateLimitWindow =
   | 'five_hour'
@@ -54,10 +55,19 @@ export type RateLimitWindow =
    * whatever model the request used, so the figure (and any warning the CLI
    * derives from it) is not evidence that the observer draws on it. Above 1
    * it is usage that legitimately ran past the cap, not a refusal. Only the
-   * provider refusing the observer's own request (`rejected`) stops the
-   * observer on it.
+   * provider refusing the observer's own request stops the observer on it:
+   * Claude Code also reports `rejected` here once the bucket is spent while it
+   * keeps serving requests on the normal allowance (#5182), so a `rejected`
+   * that arrives with a served response is not a refusal.
    */
   | 'seven_day_overage_included'
+  /**
+   * Extra usage. An account without extra usage enabled reports this bucket
+   * `rejected` (status or overageStatus) on every response, and so does one
+   * whose extra usage is spent while the normal allowance still serves it
+   * (#5182). Like `seven_day_overage_included`, a rejection here stops the
+   * observer only when its own request was refused.
+   */
   | 'overage';
 
 export interface RateLimitInfo {
@@ -109,6 +119,10 @@ export class RateLimitStore {
   private entries = new Map<RateLimitBucketKey, RateLimitEntry>();
   // Telemetry deduplication survives display-only unified-window refreshes.
   private rejections = new Map<RateLimitBucketKey, RateLimitInfo>();
+  // Which set() call last wrote each bucket. observedAt is wall-clock ms, so two
+  // events in the same millisecond would look simultaneous; this keeps them ordered.
+  private writeOrder = new Map<RateLimitBucketKey, number>();
+  private writeCount = 0;
 
   /**
    * Record a rate-limit info snapshot. Last-write-wins per bucket key.
@@ -123,6 +137,7 @@ export class RateLimitStore {
     const key: RateLimitBucketKey = info.rateLimitType ?? 'default';
     const previousRejection = this.rejections.get(key);
     const observedAt = Date.now();
+    const writeSeq = ++this.writeCount;
     const { windows: unified, malformed: malformedWindows } = readUnifiedWindows(unifiedWindows);
 
     // Other windows: refresh fields the unified snapshot actually reports.
@@ -156,6 +171,7 @@ export class RateLimitStore {
         ...(info.profile !== undefined ? { profile: info.profile } : {}),
         observedAt,
       });
+      this.writeOrder.set(window, writeSeq);
       const rejectedWindow = this.rejections.get(window);
       if (
         rejectedWindow &&
@@ -177,6 +193,7 @@ export class RateLimitStore {
       observedAt,
     };
     this.entries.set(key, merged);
+    this.writeOrder.set(key, writeSeq);
     // Compare the merged entry, so a resetsAt that only arrives via
     // unifiedWindows still dedupes repeated rejections.
     const newRejection = isNewRejection(previousRejection, merged);
@@ -191,6 +208,16 @@ export class RateLimitStore {
       this.rejections.delete(key);
     }
     return newRejection;
+  }
+
+  /**
+   * True when bucket `earlier` was last written by an older set() call than
+   * bucket `later`. Unknown order (either never written) is false.
+   */
+  writtenBefore(earlier: RateLimitBucketKey, later: RateLimitBucketKey): boolean {
+    const earlierSeq = this.writeOrder.get(earlier);
+    const laterSeq = this.writeOrder.get(later);
+    return earlierSeq !== undefined && laterSeq !== undefined && earlierSeq < laterSeq;
   }
 
   /** Snapshot a single bucket, or undefined if not yet seen. */
@@ -239,6 +266,7 @@ export class RateLimitStore {
    */
   restoreForTesting(key: RateLimitBucketKey, entry: RateLimitEntry | undefined): void {
     this.rejections.delete(key);
+    this.writeOrder.delete(key);
     if (entry) {
       this.entries.set(key, entry);
       if (entry.status === 'rejected') this.rejections.set(key, entry);
@@ -425,7 +453,42 @@ const RESET_GRACE_UTILIZATION_FLOOR = 0.85;
 export interface QuotaPause {
   kind: 'quota_guard' | 'quota_exhausted';
   message: string;
+  reason: ObserverQuotaReason;
 }
+
+export interface QuotaGuardOptions {
+  /**
+   * The provider answered the observer's current request: a response arrived
+   * in this turn. A `rejected` status on a window in
+   * SERVED_REQUEST_ADVISORY_WINDOWS is then information about a bucket the
+   * observer is not drawing on, not a refusal (#5182). Leave unset when it is
+   * not known; the rejection then stops the observer as before.
+   */
+  requestServed?: boolean;
+  /** Only the current SDK event can confirm that this request may spend extra usage. */
+  currentEvent?: RateLimitInfo;
+}
+
+function permitsExtraUsage(event: RateLimitInfo | undefined): boolean {
+  if (!event || event.overageStatus === 'rejected') return false;
+  const paidWindowStatus = event.rateLimitType === 'overage' ? event.status : undefined;
+  if (paidWindowStatus === 'rejected') return false;
+  const status = event.overageStatus ?? paidWindowStatus;
+  return status === 'allowed' || status === 'allowed_warning' || event.isUsingOverage === true;
+}
+
+/**
+ * Windows whose `rejected` the provider also reports on requests it serves
+ * (#5182): the overage-included bucket once spent, and extra usage when it is
+ * disabled or spent. A rejection on them is a refusal only when the request
+ * went unanswered. The main windows (five_hour, the weekly windows) are not
+ * here: their rejections are binding unless the observer opts into available
+ * extra usage.
+ */
+const SERVED_REQUEST_ADVISORY_WINDOWS: ReadonlySet<RateLimitWindow> = new Set<RateLimitWindow>([
+  'seven_day_overage_included',
+  'overage',
+]);
 
 export type QuotaDecision =
   | { abort: false; reason?: undefined; window?: undefined; pause?: undefined }
@@ -473,6 +536,7 @@ export function shouldAbortForQuota(
   store: RateLimitStore,
   now: number = Date.now(),
   profile?: string,
+  options: QuotaGuardOptions = {},
 ): QuotaDecision {
   // API-key users authorized per-call spend; the wall-clock guard is for
   // subscription quota only.
@@ -490,12 +554,25 @@ export function shouldAbortForQuota(
     return resetsAtMs !== undefined && resetsAtMs <= now ? undefined : entry;
   };
 
-  for (const window of GUARDED_WINDOWS) {
+  // When Claude can bill extra usage, the included windows may all be full
+  // on a payable request. The paid window still has its own limit and reserve.
+  const allowExtraUsage =
+    settings.CLAUDE_MEM_QUOTA_ALLOW_EXTRA_USAGE === 'true' && permitsExtraUsage(options.currentEvent);
+  const windows: readonly RateLimitWindow[] = allowExtraUsage ? ['overage'] : GUARDED_WINDOWS;
+  // Only an `overage` event replaces the stored overage entry, so a refusal
+  // stored before a top-up would block every later turn until a restart. A
+  // current event of another window that confirms extra usage supersedes an
+  // overage refusal written before it. The overage threshold still applies.
+  const currentBucket: RateLimitBucketKey = options.currentEvent?.rateLimitType ?? 'default';
+  const overageRefusalSuperseded =
+    allowExtraUsage && currentBucket !== 'overage' && store.writtenBefore('overage', currentBucket);
+  for (const window of windows) {
+    if (window === 'overage' && overageRefusalSuperseded) continue;
     const entry = liveEntry(window);
-    const rejection = entry && providerRejection(window, entry);
+    const rejection = entry && providerRejection(window, entry, options);
     if (rejection) return rejection;
   }
-  for (const window of GUARDED_WINDOWS) {
+  for (const window of windows) {
     const entry = liveEntry(window);
     const guard = entry && localGuard(window, entry, utilizationThreshold(window, settings), now);
     if (guard) return guard;
@@ -507,13 +584,21 @@ export function shouldAbortForQuota(
 /**
  * The provider has already declared the bucket exhausted: status='rejected',
  * or overageStatus='rejected' on the overage window. Stop regardless of
- * whether utilization is reported.
+ * whether utilization is reported, unless the window is one whose rejection
+ * the provider also reports on served requests and this request was served
+ * (#5182).
  */
-function providerRejection(window: RateLimitWindow, entry: RateLimitEntry): QuotaDecision | undefined {
+function providerRejection(
+  window: RateLimitWindow,
+  entry: RateLimitEntry,
+  options: QuotaGuardOptions = {},
+): QuotaDecision | undefined {
   const isRejected =
     entry.status === 'rejected' ||
     (window === 'overage' && entry.overageStatus === 'rejected');
   if (!isRejected) return undefined;
+  if (options.requestServed === true && SERVED_REQUEST_ADVISORY_WINDOWS.has(window)) return undefined;
+  const resetsAt = normalizeResetTimeMs(entry.resetsAt);
   return {
     abort: true,
     window,
@@ -521,6 +606,11 @@ function providerRejection(window: RateLimitWindow, entry: RateLimitEntry): Quot
     pause: {
       kind: 'quota_exhausted',
       message: `Claude rejected the request because its ${WINDOW_LABELS[window]} usage allowance is exhausted.`,
+      reason: {
+        kind: 'used_up',
+        window,
+        ...(resetsAt !== undefined ? { resetsAt } : {}),
+      },
     },
   };
 }
@@ -536,6 +626,7 @@ function localGuard(
   now: number,
 ): QuotaDecision | undefined {
   const util = entry.utilization;
+  const resetsAtMs = normalizeResetTimeMs(entry.resetsAt);
   // An explicit false means the provider is not charging the overage bucket,
   // so its utilization does not represent active quota consumption.
   const appliesUtilizationThreshold =
@@ -549,6 +640,13 @@ function localGuard(
       pause: {
         kind: 'quota_guard',
         message: `Memory capture paused: ${WINDOW_LABELS[window]} Claude usage is ${(util * 100).toFixed(1)}%, at or above the ${(threshold * 100).toFixed(0)}% pause threshold. This reserves allowance for interactive work.`,
+        reason: {
+          kind: 'limit_guard',
+          window,
+          usagePercent: Number((util * 100).toFixed(1)),
+          thresholdPercent: Number((threshold * 100).toFixed(1)),
+          ...(resetsAtMs !== undefined ? { resetsAt: resetsAtMs } : {}),
+        },
       },
     };
   }
@@ -556,7 +654,6 @@ function localGuard(
   // Reset-grace buffer: only meaningful for the rolling 5h window where
   // a fresh bucket is imminent. Skip when utilization is low — no point
   // bailing on a window that just reset to ~0%.
-  const resetsAtMs = normalizeResetTimeMs(entry.resetsAt);
   if (
     window === 'five_hour' &&
     resetsAtMs !== undefined &&
@@ -573,6 +670,12 @@ function localGuard(
         pause: {
           kind: 'quota_guard',
           message: `Memory capture paused: five-hour Claude usage is ${(util * 100).toFixed(1)}% and resets in ${minutes} minutes, within the ${RESET_GRACE_MS / 60000}-minute reserve buffer.`,
+          reason: {
+            kind: 'reset_buffer_guard',
+            window,
+            usagePercent: Number((util * 100).toFixed(1)),
+            resetsAt: resetsAtMs,
+          },
         },
       };
     }

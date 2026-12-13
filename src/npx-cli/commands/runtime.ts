@@ -3,10 +3,12 @@ import { sanitizeEnv } from '../../supervisor/env-sanitizer.js';
 import { existsSync } from 'fs';
 import { join } from 'path';
 import { styleText } from 'node:util';
-import { getBunPath } from '../install/setup-runtime.js';
+import { ensureServerEmbedder, getBunPath, hasServerEmbedder } from '../install/setup-runtime.js';
 import { npmPackageRootDirectory } from '../utils/paths.js';
-import { resolvePluginRoot, buildWorkerUrl } from '../../shared/worker-utils.js';
+import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
+import { resolvePluginRoot, buildWorkerUrl, withWorkerAuth } from '../../shared/worker-utils.js';
 import { isConnectionRefusedError } from '../../shared/connection-errors.js';
+import { BUN_NO_AUTO_INSTALL_FLAG } from '../../shared/bun-auto-install.js';
 
 /**
  * The plugin root the worker spawns from — the shared resolveWorkerScript()
@@ -59,9 +61,12 @@ function packagePluginScriptPath(scriptName: string): string {
  * process with the child's exit code. `args[0]` is the script path. Sanitizes
  * host CLI bleed-through and Anthropic credentials before launch; credentials
  * are re-read from ~/.claude-mem/.env at SDK spawn time (#2357 / #2375).
+ * Bun's auto-install is off: the worker, server and transcript watcher can
+ * load sharp, which auto-install resolves to a wasm build that freezes on its
+ * first decode (#5601).
  */
 function spawnPlugin(bunPath: string, args: string[], cwd: string, startFailureLabel = 'Bun'): void {
-  const child = spawnHidden(bunPath, args, {
+  const child = spawnHidden(bunPath, [BUN_NO_AUTO_INSTALL_FLAG, ...args], {
     stdio: 'inherit',
     cwd,
     env: sanitizeEnv(process.env),
@@ -73,8 +78,18 @@ function spawnPlugin(bunPath: string, args: string[], cwd: string, startFailureL
   });
 
   child.on('close', (exitCode) => {
-    process.exit(exitCode ?? 0);
+    process.exit(exitCode ?? 1);
   });
+}
+
+/** Use this CLI's matching worker bundle so a PR can be tested alongside an older installation. */
+export function runHistoricalChatImportCommand(args: string[]): void {
+  spawnPlugin(resolveBunOrExit(), [packagePluginScriptPath('worker-service.cjs'), 'import-chats', ...args], process.cwd());
+}
+
+/** Use this CLI's matching worker bundle for explicit local work-state recovery. */
+export function runWorkStateRecoverCommand(args: string[]): void {
+  spawnPlugin(resolveBunOrExit(), [packagePluginScriptPath('worker-service.cjs'), 'work-state-recover', ...args], process.cwd());
 }
 
 function spawnBunWorkerCommand(command: string, extraArgs: string[] = []): void {
@@ -105,8 +120,42 @@ function spawnBunServerCommand(command: string, extraArgs: string[] = []): void 
   spawnPlugin(bunPath, [serverScript, command, ...extraArgs], pluginRoot);
 }
 
+/**
+ * Whether the server may search by meaning: CLAUDE_MEM_SERVER_VECTOR_SEARCH is
+ * anything but 'false', read as the server reads it (vectorSearchMode).
+ */
+export function serverVectorSearchAllowed(): boolean {
+  return SettingsDefaultsManager.get('CLAUDE_MEM_SERVER_VECTOR_SEARCH').toLowerCase() !== 'false';
+}
+
+/**
+ * Start a server process, first installing the embedder the plugin install
+ * leaves out (installPluginDependencies). Without it the server still runs,
+ * searching by keyword only.
+ */
+async function spawnBunServerWithEmbedder(command: string, extraArgs: string[] = []): Promise<void> {
+  const pluginRoot = pluginRootOrExit();
+  const bunPath = resolveBunOrExit();
+  // With search by meaning off, the server never loads the embedder, so the
+  // install is skipped; the spawned server reads the same environment.
+  if (!serverVectorSearchAllowed()) {
+    spawnBunServerCommand(command, extraArgs);
+    return;
+  }
+  try {
+    if (!hasServerEmbedder(pluginRoot)) {
+      console.error('Installing the embedder for search by meaning (about 300 MB, once)...');
+    }
+    await ensureServerEmbedder(pluginRoot, bunPath);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    console.error(styleText('yellow', `Could not install the embedder; the server will search by keyword only.\n${message}`));
+  }
+  spawnBunServerCommand(command, extraArgs);
+}
+
 export function runServerStartCommand(): void {
-  spawnBunServerCommand('start');
+  void spawnBunServerWithEmbedder('start');
 }
 
 export function runServerStopCommand(): void {
@@ -114,7 +163,7 @@ export function runServerStopCommand(): void {
 }
 
 export function runServerRestartCommand(): void {
-  spawnBunServerCommand('restart');
+  void spawnBunServerWithEmbedder('restart');
 }
 
 export function runServerStatusCommand(): void {
@@ -125,7 +174,7 @@ export function runServerStatusCommand(): void {
 // Compose to scale generation horizontally while a single (or multiple)
 // HTTP-only server replicas serve writes/reads.
 export function runServerWorkerStartCommand(): void {
-  spawnBunServerCommand('worker', ['start']);
+  void spawnBunServerWithEmbedder('worker', ['start']);
 }
 
 export function runStartCommand(): void {
@@ -180,7 +229,6 @@ export function runMcpCommand(): void {
 
   const child = spawnHidden(process.execPath, [mcpScript], {
     stdio: 'inherit',
-    cwd: npmPackageRootDirectory(),
     env: sanitizeEnv(process.env),
   });
 
@@ -190,12 +238,12 @@ export function runMcpCommand(): void {
   });
 
   child.on('close', (exitCode) => {
-    process.exit(exitCode ?? 0);
+    process.exit(exitCode ?? 1);
   });
 }
 
 export function runHookCommand(extraArgs: string[] = []): void {
-  const workerScript = packagePluginScriptPath('worker-service.cjs');
+  const workerScript = workerServiceScriptPath(pluginRootOrExit());
   if (!existsSync(workerScript)) {
     console.error(styleText('red', `Worker script not found at: ${workerScript}`));
     process.exit(1);
@@ -214,13 +262,11 @@ export function runHookCommand(extraArgs: string[] = []): void {
   });
 
   child.on('close', (exitCode) => {
-    process.exit(exitCode ?? 0);
+    process.exit(exitCode ?? 1);
   });
 }
 
 export async function runSearchCommand(queryParts: string[]): Promise<void> {
-  pluginRootOrExit();
-
   const query = queryParts.join(' ').trim();
   if (!query) {
     console.error(styleText('red', 'Usage: npx claude-mem search <query>'));
@@ -231,7 +277,7 @@ export async function runSearchCommand(queryParts: string[]): Promise<void> {
 
   let response: Response;
   try {
-    response = await fetch(searchUrl);
+    response = await fetch(searchUrl, withWorkerAuth());
   } catch (error: unknown) {
     const message = error instanceof Error ? error.message : String(error);
     if (isConnectionRefusedError(error)) {
@@ -262,7 +308,17 @@ export async function runSearchCommand(queryParts: string[]): Promise<void> {
     process.exit(1);
   }
 
-  if (typeof data === 'object' && data !== null) {
+  // /api/search answers in the MCP tool shape: print its rendered text.
+  const content = (data as { content?: unknown } | null)?.content;
+  if (Array.isArray(content)) {
+    console.log(content
+      .filter((block): block is { type: 'text'; text: string } => block?.type === 'text' && typeof block.text === 'string')
+      .map(block => block.text)
+      .join('\n\n'));
+    if ((data as { isError?: unknown }).isError === true) {
+      process.exit(1);
+    }
+  } else if (typeof data === 'object' && data !== null) {
     console.log(JSON.stringify(data, null, 2));
   } else {
     console.log(data);
@@ -288,4 +344,12 @@ export function runTranscriptWatchCommand(): void {
 // with --source, which resolves against this directory.
 export function runMemoryIngestCommand(extraArgs: string[] = []): void {
   spawnBunWorkerCommand('memory', ['ingest', '--cwd', process.cwd(), ...extraArgs]);
+}
+
+export function runObserverGapsCommand(extraArgs: string[] = []): void {
+  spawnBunWorkerCommand('observer', ['gaps', ...extraArgs]);
+}
+
+export function runObserverSubcommand(subcommand: 'gaps' | 'recover', extraArgs: string[] = []): void {
+  spawnBunWorkerCommand('observer', [subcommand, ...extraArgs]);
 }

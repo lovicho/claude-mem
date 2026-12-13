@@ -2,23 +2,29 @@
 import { DatabaseManager } from './DatabaseManager.js';
 import { SessionManager } from './SessionManager.js';
 import { logger } from '../../utils/logger.js';
-import { buildInitPrompt, buildObservationPrompt, buildSummaryPrompt, buildContinuationPrompt } from '../../sdk/prompts.js';
+import { buildInitPrompt, buildObservationPrompt, buildSummaryPrompt, buildContinuationPrompt, buildObserverSystemPrompt } from '../../sdk/prompts.js';
 import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH, OBSERVER_WORKING_DIRECTORY_ERROR_PREFIX, paths } from '../../shared/paths.js';
 import {
   buildIsolatedEnvWithFreshOAuth,
   getAuthMethodDescription,
   resolveConfigDirProfileKey,
+  resolveSessionConfigDirProfileKey,
 } from '../../shared/EnvManager.js';
+import { sessionObserverConfigDir } from '../../shared/observer-account.js';
 import { findClaudeExecutable } from '../../shared/find-claude-executable.js';
-import type { ActiveSession, SDKUserMessage } from '../worker-types.js';
+import type { ActiveSession, PendingMessageWithId, SDKUserMessage } from '../worker-types.js';
+import { extendObservationPrompt } from './observation-batch.js';
+import { boundedInteger } from './CodexAppServerPool.js';
 import { ModeManager } from '../domain/ModeManager.js';
 import { processAgentResponse, snapshotResponseContext, takeObserverSchemaReminder, type WorkerRef } from './agents/index.js';
 import {
   createSdkSpawnFactory,
+  createStandaloneSdkSpawnFactory,
   getSdkProcessForSession,
   ensureSdkProcessExit,
   waitForSlot,
+  type SpawnedSdkProcess,
 } from '../../supervisor/process-registry.js';
 import { sanitizeEnv } from '../../supervisor/env-sanitizer.js';
 import {
@@ -30,30 +36,37 @@ import {
 
 // @ts-ignore - Agent SDK types may not be available
 import { query } from '@anthropic-ai/claude-agent-sdk';
-import { buildHardenedSdkOptions } from '../../sdk/hardened-options.js';
-import { describeObserverOutputShape, formatEmptyOutputReason } from '../../sdk/output-classifier.js';
-import { ClassifiedProviderError, isClassified } from './provider-errors.js';
+import { buildHardenedSdkOptions, resolveObserverThinkingOption } from '../../sdk/hardened-options.js';
+import { describeObserverOutputShape, formatEmptyOutputReason, isContextOverflowObserverOutput, isRateLimitedObserverOutput } from '../../sdk/output-classifier.js';
+import { ClassifiedProviderError, isClassified, PAID_SEND_BUDGET_EXHAUSTED_CODE } from './provider-errors.js';
 import { resolveSummaryTierModel, resolveTierAlias } from './model-aliases.js';
-import { accumulateClaudeUsage, observerUsageLogFields } from './observer-usage.js';
+import { accumulateClaudeUsage, normalizeObserverCallUsage, observerCallRecorder, observerUsageLogFields, type ClaudeUsageSample } from './observer-usage.js';
+import { claudeCloudBackendOf } from '../../shared/observed-billing.js';
 import {
   shouldRecycleConversation,
   describeGenerationUsage,
   resolveConversationMaxChars,
   windowAwareConversationMaxChars,
 } from '../../shared/observer-recycle.js';
-import { resolveContextWindowTokens, observationFieldMaxChars } from './context-window.js';
+import { resolveContextWindowTokens, observationFieldMaxChars, resolveObserverMaxOutputTokens } from './context-window.js';
 import { recycleObserverConversation, loadSessionStartContext, openObserverGeneration, observesBarePrompts } from './session/recycle-conversation.js';
-import { MAX_CONSECUTIVE_SDK_STREAM_EXITS, ObserverResponsePacer } from './session/response-pacer.js';
+import { MAX_CONSECUTIVE_SDK_STREAM_EXITS, RESPONSE_STALL_MS, ObserverResponsePacer } from './session/response-pacer.js';
 import { recordObserverFailure } from '../../shared/observer-health.js';
-import { IDLE_TIMEOUT_MS } from './SessionMessageBuffer.js';
+import type { ClaudeCredential } from '../../shared/quota-cooldown.js';
 import { optimizeObservationFields, buildFieldCompressionPrompt, type CompressedField, type FieldCompressor } from './field-optimizer.js';
-import { resolveFieldOptimizeTimeoutMs } from './retry.js';
+import {
+  resolveFieldCondenseEnabled,
+  resolveFieldCondenseMaxReplyChars,
+  resolveFieldCondenseMaxThinkingTokens,
+  resolveFieldOptimizeTimeoutMs,
+} from './retry.js';
 import { buildTelegramWrapupPrompt, type TelegramWrapupFormatterInput } from '../integrations/TelegramWrapupNotifier.js';
 import { telemetryBuffer } from '../telemetry/buffer.js';
 import { captureEvent } from '../telemetry/telemetry.js';
 import { clearDependencyStatus, recordClaudeCliSetupRequired, OBSERVER_DIR_UNUSABLE_CODE } from '../../shared/dependency-health.js';
 import { clearClaudeCliSelfHealAttempts } from './stale-spawn-recovery.js';
-import { paidSendBudgetForClaimedBatch } from './paid-send-budget.js';
+import { isClaimedBatchOutOfPaidSends, paidSendBudgetForClaimedBatch, type PaidSendBudget } from './paid-send-budget.js';
+import { isObserverCaptureEnabled } from '../../shared/observer-capture.js';
 
 /**
  * Module-scoped guard so the "effort parameter" hint only fires once per
@@ -66,6 +79,58 @@ import { paidSendBudgetForClaimedBatch } from './paid-send-budget.js';
 let effortHintLogged = false;
 export function __resetEffortHintLatchForTesting(): void {
   effortHintLogged = false;
+}
+
+/**
+ * The registry session id a standalone observer SDK call (field compression,
+ * Telegram wrap-up) is registered under: the session id negated. The child is
+ * a STANDALONE_SDK_PROCESS_TYPE record, which is what keeps it from stopping,
+ * or being stopped by, the generation and the session's other standalone
+ * calls. The negated id gives it its own OBSERVER_SESSIONS_DIR/<id> working
+ * directory and keeps it out of lookups by the real session id.
+ */
+export function standaloneObserverRegistrySessionId(sessionDbId: number): number {
+  return -Math.abs(sessionDbId);
+}
+
+/**
+ * Whether provider feedback says the request itself was rejected over the
+ * `thinking` parameter (#4732): an always-thinking upstream behind an
+ * Anthropic-compatible gateway refuses `thinking:{type:"disabled"}` with
+ * HTTP 400 / `invalid_request_error` (GLM words it "[1210][该模型始终思考，
+ * 不支持关闭思考…]" — no English "thinking", hence the 1210 and the Chinese
+ * phrasing in the match; the SDK's own "status 400" wrapping counts too).
+ * Both halves must agree, so ordinary prose that happens to contain
+ * "thinking", and invalid-request errors over some other parameter, never
+ * match.
+ */
+export function isThinkingRejectFeedback(text: string): boolean {
+  if (!text) return false;
+  const namesThinking = /\bthinking\b|该模型始终思考|不支持关闭思考/.test(text);
+  const invalidRequest = /\binvalid_request_error\b|\b1210\b|\bstatus:?\s*400\b|\bHTTP\s*400\b/i.test(text);
+  return namesThinking && invalidRequest;
+}
+
+/**
+ * Flatten a thrown provider error into the text the thinking-reject match runs
+ * against: the message, the structured HTTP status (`status 400`, so a thrown
+ * 400 whose message only names thinking still matches), and any structured
+ * body (the SDK attaches the 400 JSON to `.body`, mirroring the effort-hint
+ * inspection in classifyClaudeError).
+ */
+export function describeErrorFeedbackText(error: unknown): string {
+  const errAny = error as { message?: unknown; body?: unknown; status?: unknown; statusCode?: unknown } | null;
+  const parts: string[] = [];
+  if (typeof errAny?.message === 'string') parts.push(errAny.message);
+  const status = errAny?.status ?? errAny?.statusCode;
+  if (typeof status === 'number' || typeof status === 'string') parts.push(`status ${status}`);
+  const body = errAny?.body;
+  if (typeof body === 'string') {
+    parts.push(body);
+  } else if (body && typeof body === 'object') {
+    try { parts.push(JSON.stringify(body)); } catch { /* unserializable body: the message stands alone */ }
+  }
+  return parts.join('\n');
 }
 
 /**
@@ -92,6 +157,33 @@ function isSpawnFailure(error: unknown): boolean {
  *     Windows .cmd/.bat shim the SDK cannot launch without a shell
  *   - Anthropic-specific message strings ("Invalid API key", "Prompt is too long")
  */
+const CLAUDE_MODEL_REFUSAL_STATUS_LINE = /^There's an issue with the selected model \([^)\n]*\)\. It may not exist or you may not have access to it\.(?: Run --model to pick a different model\.)?$/;
+
+/** model_unavailable is the code the session-start warning reads to say a restart will not help. */
+function claudeModelRefused(message: string, cause: unknown): ClassifiedProviderError {
+  return new ClassifiedProviderError(message, {
+    kind: 'unrecoverable',
+    code: 'model_unavailable',
+    action: 'Set CLAUDE_MEM_MODEL in ~/.claude-mem/settings.json to a model this account or gateway serves. The worker also inherits ANTHROPIC_MODEL and ANTHROPIC_DEFAULT_*_MODEL from the environment it started in, so check those too.',
+    cause,
+  });
+}
+
+interface ClaudeTurn {
+  current: ReturnType<typeof snapshotResponseContext>;
+  // Set only when a claimed prompt reaches the SDK. A claim can precede
+  // dispatch by a whole field-compression request.
+  liveSend?: PaidSendBudget;
+}
+
+function settleLiveSend(turn: ClaudeTurn, refusedBeforeInference = false): void {
+  // Text, a result frame and stream termination can all describe one send.
+  // A 429 and "Prompt is too long" end the turn before inference. Clear the
+  // marker so a later frame or stream exit cannot charge the refused send.
+  if (!refusedBeforeInference) turn.liveSend?.recordPaidSend();
+  turn.liveSend = undefined;
+}
+
 export function classifyClaudeError(err: unknown): ClassifiedProviderError {
   const message = err instanceof Error ? err.message : String(err);
   const errAny = err as { name?: string; status?: number; error?: { type?: string }; body?: unknown };
@@ -148,8 +240,13 @@ export function classifyClaudeError(err: unknown): ClassifiedProviderError {
     return new ClassifiedProviderError(message, { kind: 'rate_limit', cause: err });
   }
 
-  // Quota.
-  if (message.toLowerCase().includes('quota exceeded')) {
+  // Quota. A spent API key's credit balance comes back as a 400
+  // invalid_request_error ("API Error: 400 {…credit balance is too low…}"),
+  // so it is matched here, before the 400 branches call it unrecoverable.
+  if (
+    message.toLowerCase().includes('quota exceeded') ||
+    /\bcredit balance is too low\b/i.test(describeErrorFeedbackText(err))
+  ) {
     return new ClassifiedProviderError(message, { kind: 'quota_exhausted', cause: err });
   }
 
@@ -208,6 +305,15 @@ export function classifyClaudeError(err: unknown): ClassifiedProviderError {
     return new ClassifiedProviderError(message, { kind: 'unrecoverable', cause: err });
   }
 
+  // The same refusal as a thrown error: the SDK raises "Claude Code returned an
+  // error result: There's an issue with the selected model (...)".
+  if (
+    typeof errAny.status !== 'number' &&
+    (/\bunrecognized_model\b/i.test(message) || /\bthere's an issue with the selected model\b/i.test(message))
+  ) {
+    return claudeModelRefused(message, err);
+  }
+
   // Server errors → transient.
   if (typeof errAny.status === 'number' && errAny.status >= 500 && errAny.status < 600) {
     return new ClassifiedProviderError(message, { kind: 'transient', cause: err });
@@ -238,6 +344,152 @@ export function computeFullContextTokens(
   );
 }
 
+/**
+ * The credential a Claude spawn bills, from the env it is spawned with. With no
+ * key, no gateway token and no gateway URL the CLI runs on the Claude Code
+ * login, whether a fresh token was injected or the CLI uses its own stored one
+ * (the token read came back expired or absent). A gateway run is neither.
+ */
+export function observerCredentialOf(spawnEnv: Record<string, string | undefined>): ClaudeCredential | undefined {
+  if (spawnEnv.ANTHROPIC_API_KEY) return 'api-key';
+  if (spawnEnv.ANTHROPIC_AUTH_TOKEN || spawnEnv.ANTHROPIC_BASE_URL) return undefined;
+  return 'subscription';
+}
+
+/** Model name the Claude Code CLI puts on assistant messages it writes itself, such as an API error notice. */
+const SYNTHETIC_ASSISTANT_MODEL = '<synthetic>';
+
+type ClaudeCallFrame = { id?: string; model?: string; usage?: ClaudeUsageSample };
+const CLAUDE_USAGE_FIELDS = [
+  'input_tokens', 'cache_creation_input_tokens', 'cache_read_input_tokens', 'output_tokens',
+] as const;
+
+/**
+ * Assistant frames may repeat while streaming; result.usage is per turn.
+ * Accounting is a local receipt: add() and finish() never throw, so a failure
+ * here cannot replace the turn's own error or skip the cleanup that follows
+ * them in the providers' finally blocks.
+ */
+function collectClaudeTurnUsage(record: ReturnType<typeof observerCallRecorder>) {
+  const calls = new Map<string, ClaudeCallFrame>();
+  let unidentifiedFrames = 0;
+  let unidentified: ClaudeCallFrame | undefined;
+  let sawSynthetic = false;
+
+  function mergeUsage(prior?: ClaudeUsageSample, latest?: ClaudeUsageSample): ClaudeUsageSample {
+    const merged = { ...prior };
+    for (const field of CLAUDE_USAGE_FIELDS) {
+      if (latest?.[field] != null) merged[field] = latest[field];
+    }
+    if (latest?.cache_creation !== undefined) merged.cache_creation = latest.cache_creation;
+    return merged;
+  }
+
+  function addFrame(frame: ClaudeCallFrame): void {
+    if (frame.model === SYNTHETIC_ASSISTANT_MODEL) {
+      sawSynthetic = true;
+      return;
+    }
+    if (frame.id) {
+      const prior = calls.get(frame.id);
+      calls.set(frame.id, {
+        model: frame.model || prior?.model,
+        usage: mergeUsage(prior?.usage, frame.usage),
+      });
+    } else {
+      unidentifiedFrames++;
+      unidentified = frame;
+    }
+  }
+
+  function recordTurn(usage?: ClaudeUsageSample, succeeded = false): void {
+    const observed = [...calls.values()];
+    const finalized = succeeded && usage?.output_tokens != null;
+    const reported = (sample?: ClaudeUsageSample) =>
+      CLAUDE_USAGE_FIELDS.some(field => (sample?.[field] ?? 0) > 0);
+    const mixedFrames = unidentifiedFrames > 0 && observed.length > 0;
+
+    if (observed.length <= 1 && !(mixedFrames && usage)) {
+      const frame = observed[0] ?? unidentified;
+      const ambiguous = unidentifiedFrames > 0 || observed.length === 0;
+      const snapshot = mergeUsage(frame?.usage, usage);
+      if ((succeeded && (frame || !sawSynthetic)) || reported(snapshot)) {
+        const normalized = normalizeObserverCallUsage(snapshot, 'disjoint-input');
+        record({ ...normalized, hasReportedUsage: normalized.hasReportedUsage && !ambiguous && finalized }, frame?.model);
+      }
+    } else {
+      // Opaque frames could duplicate a known reply. Only the finalized
+      // usage establishes additional tokens, and it cannot assign a model.
+      let reconciled = true;
+      const observedTotals: ClaudeUsageSample = {};
+      const remainder: ClaudeUsageSample = {};
+      for (const field of CLAUDE_USAGE_FIELDS) {
+        const missing = observed.filter(call => call.usage?.[field] == null);
+        const known = observed.reduce((sum, call) => sum + (call.usage?.[field] ?? 0), 0);
+        observedTotals[field] = known;
+        const final = usage?.[field];
+        if (final == null) continue;
+        if (mixedFrames && final >= known) {
+          remainder[field] = final - known;
+        } else if (!mixedFrames && missing.length === 1 && final >= known) {
+          missing[0].usage = { ...missing[0].usage, [field]: final - known };
+        } else if (final !== known) {
+          reconciled = false;
+        }
+      }
+      if (!reconciled) {
+        // Final totals replace provisional counts without assigning them to a model.
+        const normalized = normalizeObserverCallUsage(mergeUsage(observedTotals, usage), 'disjoint-input');
+        record({ ...normalized, hasReportedUsage: false, callCount: observed.length }, null);
+      } else {
+        const attributed = !mixedFrames || CLAUDE_USAGE_FIELDS.every(field => remainder[field] === 0);
+        for (const frame of observed) {
+          if (!succeeded && !reported(frame.usage)) continue;
+          const normalized = normalizeObserverCallUsage(frame.usage ?? {}, 'disjoint-input');
+          record({ ...normalized, hasReportedUsage: normalized.hasReportedUsage && finalized && attributed }, frame.model);
+        }
+        if (reported(remainder)) {
+          const normalized = normalizeObserverCallUsage(remainder, 'disjoint-input');
+          record({ ...normalized, hasReportedUsage: false }, null);
+        }
+      }
+    }
+  }
+
+  function warnAccountingFailure(step: 'add' | 'finish', error: unknown): void {
+    logger.warn('SDK', `Could not account observer usage (${step})`, {},
+      error instanceof Error ? error : new Error(String(error)));
+  }
+
+  return {
+    add(frame: ClaudeCallFrame): void {
+      try {
+        addFrame(frame);
+      } catch (error) {
+        warnAccountingFailure('add', error);
+      }
+    },
+    finish(usage?: ClaudeUsageSample, succeeded = false): void {
+      try {
+        recordTurn(usage, succeeded);
+      } catch (error) {
+        warnAccountingFailure('finish', error);
+      } finally {
+        calls.clear();
+        unidentified = undefined;
+        unidentifiedFrames = 0;
+        sawSynthetic = false;
+      }
+    },
+  };
+}
+
+function claudeUsageBilling(env: Record<string, string | undefined>) {
+  if (env.ANTHROPIC_BASE_URL || claudeCloudBackendOf(env)) return 'unknown' as const;
+  const credential = observerCredentialOf(env);
+  return credential === 'api-key' ? 'api' as const : credential ?? 'unknown';
+}
+
 export class ClaudeProvider {
   private dbManager: DatabaseManager;
   private sessionManager: SessionManager;
@@ -257,7 +509,7 @@ export class ClaudeProvider {
 
   /** How long an unanswered prompt may go without SDK activity (#4066). */
   private responseStallMs(): number {
-    return IDLE_TIMEOUT_MS;
+    return RESPONSE_STALL_MS;
   }
 
   constructor(dbManager: DatabaseManager, sessionManager: SessionManager) {
@@ -316,7 +568,7 @@ export class ClaudeProvider {
     // Find and validate Claude executable (shared utility, closes #2222)
     let claudePath: string;
     try {
-      claudePath = findClaudeExecutable('SDK');
+      claudePath = await findClaudeExecutable('SDK');
       clearDependencyStatus('claude_cli');
       clearClaudeCliSelfHealAttempts();
     } catch (error) {
@@ -332,7 +584,7 @@ export class ClaudeProvider {
     // accumulator starts from zero — reset the per-turn cost baseline with it.
     session.lastResultTotalCostUsd = null;
 
-    const activeResponseContext = { current: snapshotResponseContext(session) };
+    const activeResponseContext: ClaudeTurn = { current: snapshotResponseContext(session) };
     const compressField: FieldCompressor = (text, budgetChars, signal) =>
       this.compressField(text, budgetChars, session, modelId, claudePath, signal);
     // Paces the streaming feed to one unanswered prompt per generation (#4066).
@@ -372,14 +624,34 @@ export class ClaudeProvider {
     // broken stream, so the catch below leaves it to the runner, which books
     // it in observer health.
     let responseProcessingThrew = false;
+    let turnUsage: ReturnType<typeof collectClaudeTurnUsage> | undefined;
     try {
-      const isolatedEnv = sanitizeEnv(await buildIsolatedEnvWithFreshOAuth());
-      const authMethod = getAuthMethodDescription();
+      session.unusableClaudeLoginReason = null;
+      // #6996: with the opt-in on, this session's own account fixes the SDK
+      // child's env for its whole life, just as the worker-wide profile did.
+      const sessionConfigDir = sessionObserverConfigDir(session);
+      const isolatedEnv = sanitizeEnv(await buildIsolatedEnvWithFreshOAuth(true, {
+        standIn: session.claudeAuthOverride ?? undefined,
+        onUnusableLogin: reason => { session.unusableClaudeLoginReason = reason; },
+        ...(sessionConfigDir !== undefined ? { sessionConfigDir } : {}),
+      }));
+      session.observerAuth = observerCredentialOf(isolatedEnv);
+      turnUsage = collectClaudeTurnUsage(observerCallRecorder(() => this.dbManager.getSessionStore().db, {
+        sessionDbId: session.sessionDbId, provider: 'claude',
+        billing: claudeUsageBilling(isolatedEnv), model: modelId || null,
+      }));
+      // A quota-fallback run is labelled by what it actually bills: the quota
+      // guard protects a login it runs on, and never pauses a key.
+      const authMethod = !session.claudeAuthOverride ? getAuthMethodDescription()
+        : session.observerAuth === 'api-key' ? 'API key (quota fallback run)'
+          : 'Claude Code OAuth token (quota fallback run)';
       // The account this generator bills for its whole life: its env (and so
       // its OAuth identity) is fixed at spawn, even if the setting changes
       // while it runs. Quota snapshots are tagged with it and checked against
       // it, and a refusal it hits arms the breaker under it.
-      const observerProfile = resolveConfigDirProfileKey();
+      const observerProfile = sessionConfigDir !== undefined
+        ? resolveSessionConfigDirProfileKey(sessionConfigDir)
+        : resolveConfigDirProfileKey();
       session.observerProfile = observerProfile;
 
       logger.info('SDK', 'Starting SDK query', {
@@ -414,6 +686,19 @@ export class ClaudeProvider {
           env: isolatedEnv,  // Use isolated credentials from ~/.claude-mem/.env, not process.env
           pathToClaudeCodeExecutable: claudePath,
           abortController: session.abortController,
+          // Anchor the observer framing as the system prompt. Without it the
+          // init/summary text and the observed transcript all arrive as user
+          // turns, and a small model can read the summary request as an
+          // instruction injected by the session it is observing (#7041).
+          systemPrompt: buildObserverSystemPrompt(ModeManager.getInstance().getActiveMode()),
+          // #4732: the thinking param is operator-configurable, and a session
+          // whose gateway already refused `disabled` sends nothing at all —
+          // re-sending a refused request would just reproduce the 400.
+          thinking: resolveObserverThinkingOption(
+            session.observerThinkingStripped
+              ? 'omit'
+              : SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_OBSERVER_THINKING,
+          ),
           ...(shouldResume && session.memorySessionId ? { resume: session.memorySessionId } : {}),
           spawnClaudeCodeProcess: createSdkSpawnFactory(session.sessionDbId, slotReservation, observerExtraArgs),
         });
@@ -465,6 +750,11 @@ export class ClaudeProvider {
         });
       };
 
+      // Whether the provider answered the current turn's request: set by its
+      // first assistant frame, cleared when the turn's result arrives. The
+      // quota guard reads it to tell a refusal from a served request that
+      // carries a rejected overage bucket (#5182).
+      let turnServed = false;
       for await (const message of queryResult) {
         // A stall already handed the claimed batch back to pending; a frame
         // processed now would be stored twice once the batch is re-sent (#4066).
@@ -502,7 +792,12 @@ export class ClaudeProvider {
               observed_billing: session.observedBilling,
             });
           }
-          const decision = shouldAbortForQuota(authMethod, globalRateLimitStore, Date.now(), observerProfile);
+          // A rejection on an overage bucket that arrives with a served
+          // response is not a refusal of this request (#5182).
+          const decision = shouldAbortForQuota(authMethod, globalRateLimitStore, Date.now(), observerProfile, {
+            requestServed: turnServed,
+            currentEvent: info,
+          });
           if (decision.abort) {
             logger.warn('SDK', `Aborting session for quota guard: ${decision.reason}`, {
               sessionDbId: session.sessionDbId,
@@ -552,6 +847,7 @@ export class ClaudeProvider {
         }
 
         if (message.type === 'assistant') {
+          turnServed = true;
           const content = message.message.content;
           // A turn can arrive as several assistant messages, and a frame that
           // holds only thinking or tool_use blocks carries no text at all.
@@ -574,6 +870,7 @@ export class ClaudeProvider {
           const responseSize = textContent.length;
 
           const usage = message.message.usage;
+          if (!message.error || message.message.model === SYNTHETIC_ASSISTANT_MODEL) turnUsage.add(message.message);
           if (usage) {
             accumulateClaudeUsage(session, usage);
             if (computeFullContextTokens(usage) > 0) turnReportedInput = true;
@@ -600,7 +897,7 @@ export class ClaudeProvider {
             turnEmptyOutputReason = emptyOutputReason;
             logger.debug('SDK', 'Assistant frame carried no text block, leaving queued batch intact', {
               sessionId: session.sessionDbId,
-              promptNumber: session.lastPromptNumber,
+              promptNumber: activeResponseContext.current?.promptNumber ?? session.lastPromptNumber,
               blockTypes: Array.isArray(content)
                 ? [...new Set(content.map((c: any) => String(c?.type)))].join(',')
                 : typeof content,
@@ -618,7 +915,7 @@ export class ClaudeProvider {
               : textContent;
             logger.dataOut('SDK', `Response received (${responseSize} chars)`, {
               sessionId: session.sessionDbId,
-              promptNumber: session.lastPromptNumber
+              promptNumber: activeResponseContext.current?.promptNumber ?? session.lastPromptNumber
             }, truncatedResponse);
           }
 
@@ -630,6 +927,14 @@ export class ClaudeProvider {
             throw new Error('Invalid API key: check your API key configuration in ~/.claude-mem/settings.json or ~/.claude-mem/.env');
           }
 
+          // The CLI's own model refusal (#5315). Without this it reaches the
+          // parser as prose and the batch is dropped with restart advice that
+          // cannot help. An observation may quote the phrase (#4253), so only
+          // the structured error or the whole status line counts.
+          if (message.error === 'model_not_found' || CLAUDE_MODEL_REFUSAL_STATUS_LINE.test(textContent.trim())) {
+            throw claudeModelRefused(textContent.trim(), null);
+          }
+
           // The frame names the model that served the turn (an alias such as
           // `haiku` arrives as its dated id). It is read off the CLI's stdout,
           // so a frame without one keeps the requested model, as the other
@@ -637,6 +942,8 @@ export class ClaudeProvider {
           const reportedModel = message.message.model;
           const servedModel = typeof reportedModel === 'string' && reportedModel ? reportedModel : modelId;
 
+          settleLiveSend(activeResponseContext,
+            isRateLimitedObserverOutput(textContent) || isContextOverflowObserverOutput(textContent));
           pacer.processingStarted();
           try {
             const stored = await processAgentResponse(
@@ -655,6 +962,8 @@ export class ClaudeProvider {
             );
             if (stored) {
               turnInsertedObservationIds.push(...(stored.insertedObservationIds ?? []));
+              // A summary a repeated Stop reused is tracked too: the result's
+              // usage can only raise it, because updateDiscoveryTokens keeps the maximum.
               turnSummaryId = stored.summaryId ?? turnSummaryId;
             }
           } catch (processingError) {
@@ -670,18 +979,15 @@ export class ClaudeProvider {
         }
 
         if (message.type === 'result') {
+          turnServed = false;
           // The result message carries the turn's finalized usage (per-turn,
           // not cumulative — verified empirically against the SDK) plus a
           // CUMULATIVE total_cost_usd; per-compression cost is the delta
           // between consecutive results. The assistant message's
           // usage.output_tokens is an early-streaming placeholder and must
           // never feed telemetry.
-          const resultUsage = (message as any).usage as {
-            input_tokens?: number;
-            cache_creation_input_tokens?: number;
-            cache_read_input_tokens?: number;
-            output_tokens?: number;
-          } | undefined;
+          const resultUsage: ClaudeUsageSample | undefined = message.usage;
+          turnUsage.finish(resultUsage, !message.is_error && message.subtype === 'success');
           // What this turn actually read feeds the generation budget (#2957):
           // the proxy history misses the SDK's system prompt and tool schemas.
           // An init turn's reading is not kept, so a budget smaller than the
@@ -712,6 +1018,7 @@ export class ClaudeProvider {
                   turnSummaryId,
                   missedInput + (resultUsage.output_tokens || 0),
                 );
+                this.dbManager.getCloudSync()?.notify();
               }
             }
           }
@@ -749,6 +1056,21 @@ export class ClaudeProvider {
           const resultSubtype = (message as any).subtype as string | undefined;
           const resultIsError = (message as any).is_error === true || resultSubtype !== 'success';
 
+          // the result frame is authoritative for this turn's usage. keep the
+          // fields flat so the info logger prints every count, and skip the
+          // synthetic init prompt because it is not an observer response.
+          if (resultUsage && session.lastGeneratorSource !== 'init') {
+            logger.info('SDK', 'Observer turn usage', {
+              sessionId: session.sessionDbId,
+              promptNumber: activeResponseContext.current?.promptNumber ?? session.lastPromptNumber,
+              inputTokens: resultUsage.input_tokens ?? 0,
+              cacheCreationInputTokens: resultUsage.cache_creation_input_tokens ?? 0,
+              cacheReadInputTokens: resultUsage.cache_read_input_tokens ?? 0,
+              fullContextTokens: computeFullContextTokens(resultUsage),
+              outputTokens: resultUsage.output_tokens ?? 0,
+            });
+          }
+
           // The turn is over and the model never emitted text. Only a
           // successful turn means the model read the batch — forward its empty
           // answer once, and ResponseProcessor holds it to the skip contract
@@ -759,18 +1081,55 @@ export class ClaudeProvider {
           // always pending while a batch is re-queued, so the buffer never
           // idles out, and an endlessly failing turn would spin on it.
           if (!turnDispatchedText) {
-            if (resultIsError && !retriedAfterErrorResult) {
+            // #4732: an always-thinking gateway upstream rejects the
+            // thinking param with 400/1210 and the CLI reports it as a
+            // failed turn whose empty reply would flow down the
+            // no-observation-XML path and drop the claimed batch. Name the
+            // rejection on the first sight, strip the param for every later
+            // generation on this session, and pause this one as a transport
+            // exit: the claimed batch is re-queued and the transport resume
+            // opens the next generation with thinking omitted. One strip
+            // per session — if the gateway refused the param once it keeps
+            // refusing it, and a second pause here would just loop. This sits
+            // above the ordinary one-retry gate: an earlier textless failure
+            // that already used that retry must not hide the rejection.
+            const resultErrorFeedback = [
+              typeof (message as any).result === 'string' ? (message as any).result : '',
+              ...(((message as any).errors as string[] | undefined) ?? []),
+            ].join('\n');
+            if (resultIsError && !session.observerThinkingStripped && isThinkingRejectFeedback(resultErrorFeedback)) {
+              session.observerThinkingStripped = true;
+              logger.warn('SDK', 'Upstream rejected the thinking parameter; retrying the next generation with it stripped (#4732)', {
+                sessionId: session.sessionDbId,
+                claimed: session.claimedMessageIds.length,
+              });
+              await this.resetProcessingFor(session);
+              session.abortReason = 'transport:thinking_rejected';
+              try {
+                session.abortController.abort();
+              } catch {
+                // best-effort
+              }
+              break;
+            }
+            // A textless error result can carry the same 429 as an assistant
+            // frame. Give it to the normal throttle handler before any retry.
+            const throttled = resultIsError && isRateLimitedObserverOutput(resultErrorFeedback);
+            settleLiveSend(activeResponseContext, throttled);
+            // With no paid send left, a re-queue would only park the batch
+            // unreported: ResponseProcessor reports it and routes around Claude.
+            if (resultIsError && !throttled && !retriedAfterErrorResult && !isClaimedBatchOutOfPaidSends(session)) {
               retriedAfterErrorResult = true;
               logger.warn('SDK', 'SDK turn failed before emitting text, re-queueing the claimed batch', {
                 sessionId: session.sessionDbId,
                 subtype: resultSubtype,
               });
-              await this.sessionManager.resetProcessingToPending(session.sessionDbId);
+              await this.resetProcessingFor(session);
             } else {
               pacer.processingStarted();
               try {
                 await processAgentResponse(
-                  '',
+                  throttled ? resultErrorFeedback : '',
                   session,
                   this.dbManager,
                   this.sessionManager,
@@ -815,6 +1174,7 @@ export class ClaudeProvider {
       // The abort also wakes a generator parked in the message drain between
       // turns, which pacer.close() alone does not reach.
       if (!session.abortReason) {
+        settleLiveSend(activeResponseContext);
         await this.releaseClaimedBatchForTransportExit(session, 'transport:sdk_eof');
       }
     } catch (error) {
@@ -826,10 +1186,48 @@ export class ClaudeProvider {
       // goes with it, so the recheck gate does not re-run the same file. Any
       // other error keeps its own shape.
       if (isSpawnFailure(error)) this.recordAndThrowClassified(error, claudePath);
+      // #4732: the CLI can also surface the thinking rejection as a thrown
+      // 400 instead of an error result frame. Same response as the result-frame
+      // branch above: name it, strip the param for the next generation, and
+      // release the claimed batch through the transport exit so the resume
+      // retries with thinking omitted. The transport exit aborts the session
+      // controller and keeps the session, so the error rethrown below is
+      // ignored by the generator's catch (SessionRoutes: an error after abort
+      // is not booked as an observer failure) and the batch is retried.
+      if (
+        !session.abortReason &&
+        !responseProcessingThrew &&
+        !session.observerThinkingStripped &&
+        isThinkingRejectFeedback(describeErrorFeedbackText(error))
+      ) {
+        session.observerThinkingStripped = true;
+        logger.warn('SDK', 'Upstream rejected the thinking parameter; retrying the next generation with it stripped (#4732)', {
+          sessionId: session.sessionDbId,
+          claimed: session.claimedMessageIds.length,
+        });
+        await this.releaseClaimedBatchForTransportExit(session, 'transport:thinking_rejected');
+      }
+      // A spent allowance thrown by the CLI (a spent API key's credit balance
+      // arrives as a 400) pauses like the quota prose path: the claimed batch
+      // goes back to pending, and the classified error tells the runner to
+      // book a quota pause instead of a generic failure.
+      if (!session.abortReason && !responseProcessingThrew && !isClassified(error)) {
+        const classified = classifyClaudeError(error);
+        if (classified.kind === 'quota_exhausted') {
+          session.abortReason = 'quota:unknown:quota_exhausted';
+          try {
+            session.abortController.abort();
+          } catch {
+            // best-effort
+          }
+          await this.resetProcessingFor(session);
+          throw classified;
+        }
+      }
       // The stream broke with the batch still claimed. Only a transient fault
       // of the stream itself is released for the transport resume. Anything
       // classifyClaudeError calls non-transient (a refused credential, a 400,
-      // "Prompt is too long", a quota) and any throw from processAgentResponse
+      // "Prompt is too long") and any throw from processAgentResponse
       // (storage) is rethrown untouched, so the runner books it in observer
       // health exactly as before instead of resending it on the backoff.
       if (
@@ -838,12 +1236,14 @@ export class ClaudeProvider {
         !isClassified(error) &&
         classifyClaudeError(error).kind === 'transient'
       ) {
+        settleLiveSend(activeResponseContext);
         await this.releaseClaimedBatchForTransportExit(session, 'transport:sdk_stream');
       }
       throw error;
     } finally {
       // Whatever ended the stream (throw, quota break, abort), nothing will
       // answer the feed's last prompt any more.
+      turnUsage?.finish();
       pacer.close();
       // Safety net for paths where the SDK never invoked the spawn factory;
       // a leaked reservation would occupy an agent slot until worker restart.
@@ -870,6 +1270,19 @@ export class ClaudeProvider {
   }
 
   /**
+   * Reset claimed work on the source this session actually reads. Transient
+   * recovery sessions own an isolated queue and must never touch the live
+   * SessionManager buffer.
+   */
+  private async resetProcessingFor(session: ActiveSession): Promise<void> {
+    if (session.transientMessageSource) {
+      session.transientMessageSource.resetProcessingToPending();
+      return;
+    }
+    await this.sessionManager.resetProcessingToPending(session.sessionDbId);
+  }
+
+  /**
    * End a generation whose SDK stream ended or broke without a result (#4066
    * left these two exits unnamed). The `transport` category is one
    * GeneratorExitHandler preserves, so the session and its buffer survive for
@@ -891,7 +1304,7 @@ export class ClaudeProvider {
       // best-effort
     }
     if (session.claimedMessageIds.length > 0) {
-      await this.sessionManager.resetProcessingToPending(session.sessionDbId);
+      await this.resetProcessingFor(session);
     }
     // Transport resumes are not bounded off the gateway, so a child that keeps
     // exiting would stall capture with nothing booked. Tell observer health
@@ -914,11 +1327,43 @@ export class ClaudeProvider {
       contentSessionId: string;
       project: string;
       signals?: AbortSignal[];
+      /** Set when the session's gateway already refused the thinking param (#4732). */
+      thinkingStripped?: boolean;
+      /** The session's quota-fallback credential (ActiveSession.claudeAuthOverride). */
+      standIn?: ClaudeCredential;
+      /** The session's own observer account (#6996), when the opt-in is on. */
+      sessionConfigDir?: string | null;
+      /**
+       * Stream partial messages (`includePartialMessages: true`) so condense
+       * calls can track thinking tokens and reply text live (#6503). Absent on
+       * non-condense callers such as the Telegram wrap-up.
+       */
+      includePartialMessages?: boolean;
+      recordFieldCompressionUsage?: boolean;
+      /**
+       * Separate streaming hard caps for the condense call (#6503). When either
+       * budget is exceeded while streaming, the child is signaled directly and
+       * aborted so the CLI never sees a cut and never retries.
+       */
+      streamBudgets?: {
+        maxThinkingTokens?: number;
+        maxReplyChars?: number;
+      };
     },
     modelId: string,
     claudePath: string,
-  ): Promise<string | null> {
-    const isolatedEnv = sanitizeEnv(await buildIsolatedEnvWithFreshOAuth());
+  ): Promise<{ text: string; stopReason: 'end_turn' | 'max_tokens' } | null> {
+    const isolatedEnv = sanitizeEnv(await buildIsolatedEnvWithFreshOAuth(true, {
+      standIn: context.standIn,
+      ...(Object.prototype.hasOwnProperty.call(context, 'sessionConfigDir')
+        ? { sessionConfigDir: context.sessionConfigDir } : {}),
+    }));
+    const turnUsage = context.recordFieldCompressionUsage
+      ? collectClaudeTurnUsage(observerCallRecorder(() => this.dbManager.getSessionStore().db, {
+        sessionDbId: context.sessionDbId, provider: 'claude',
+        billing: claudeUsageBilling(isolatedEnv), model: modelId || null,
+      }))
+      : undefined;
     const controller = new AbortController();
     const abort = () => controller.abort();
     const signals = context.signals ?? [];
@@ -926,6 +1371,30 @@ export class ClaudeProvider {
       source.addEventListener('abort', abort, { once: true });
       if (source.aborted) abort();
     }
+    const baseSpawnFactory = createStandaloneSdkSpawnFactory(standaloneObserverRegistrySessionId(context.sessionDbId));
+    let spawnedChild: SpawnedSdkProcess | null = null;
+    const spawnClaudeCodeProcess = (spawnOptions: Parameters<typeof baseSpawnFactory>[0]): SpawnedSdkProcess => {
+      const child = baseSpawnFactory(spawnOptions);
+      spawnedChild = child;
+      return child;
+    };
+    // Signal the child directly before abort(): abort() alone takes ~2s to
+    // reach the CLI subprocess, whereas SIGTERM stops it before it can retry
+    // or keep streaming (#6503).
+    const stopChild = (): void => {
+      if (spawnedChild && !spawnedChild.killed && spawnedChild.exitCode === null) {
+        try {
+          spawnedChild.kill('SIGTERM');
+        } catch {
+          // best-effort: child may have already exited
+        }
+      }
+      try {
+        controller.abort();
+      } catch {
+        // best-effort
+      }
+    };
     try {
       if (controller.signal.aborted) return null;
       const result = query({
@@ -937,27 +1406,125 @@ export class ClaudeProvider {
             contentSessionId: context.contentSessionId,
             project: context.project,
             model: modelId,
-            env: isolatedEnv,
+            // A one-turn prompt has no subsequent turn to reuse its cache.
+            env: { ...isolatedEnv, DISABLE_PROMPT_CACHING: '1' },
             pathToClaudeCodeExecutable: claudePath,
             abortController: controller,
+            // Same thinking policy as the generation path (#4732): the
+            // operator's setting, overridden by a session that already had
+            // the param refused once.
+            thinking: resolveObserverThinkingOption(
+              context.thinkingStripped
+                ? 'omit'
+                : SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_OBSERVER_THINKING,
+            ),
+            // Register the child so the shutdown cascade reaches it. A
+            // standalone record takes no slot and stops no other SDK child:
+            // the two field compressions of one observation run at once.
+            spawnClaudeCodeProcess,
           }),
           maxTurns: 1,
+          ...(context.includePartialMessages ? { includePartialMessages: true } : {}),
         },
       });
 
+      const maxThinkingTokens = context.streamBudgets?.maxThinkingTokens;
+      const maxReplyChars = context.streamBudgets?.maxReplyChars;
+      let thinkingTokens = 0;
+      let replyChars = 0;
+      let stoppedByBudget: 'thinking' | 'reply' | null = null;
       let out = '';
-      for await (const message of result) {
-        if (message.type === 'assistant') {
-          const content = (message as any).message.content;
-          out += Array.isArray(content)
-            ? content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n')
-            : typeof content === 'string' ? content : '';
+      let completed = false;
+      try {
+        for await (const message of result) {
+          if (
+            message.type === 'system' &&
+            (message as any).subtype === 'thinking_tokens' &&
+            typeof (message as any).estimated_tokens === 'number'
+          ) {
+            thinkingTokens = Math.max(thinkingTokens, (message as any).estimated_tokens);
+            if (maxThinkingTokens !== undefined && thinkingTokens > maxThinkingTokens) {
+              stoppedByBudget = 'thinking';
+              stopChild();
+              break;
+            }
+          }
+          if (message.type === 'stream_event') {
+            const { event } = message;
+            if (event?.type === 'message_start') {
+              const { id, model, usage } = event.message;
+              // Keep the provider's input counts if a cap stops the stream
+              // before the complete assistant frame. Output is still provisional.
+              turnUsage?.add({ id, model, usage: { ...usage, output_tokens: undefined } });
+            }
+            if (
+              event?.type === 'content_block_delta' &&
+              event.delta?.type === 'text_delta' &&
+              typeof event.delta.text === 'string'
+            ) {
+              replyChars += event.delta.text.length;
+              if (maxReplyChars !== undefined && replyChars > maxReplyChars) {
+                stoppedByBudget = 'reply';
+                stopChild();
+                break;
+              }
+            }
+          }
+          if (message.type === 'assistant') {
+            const synthetic = message.message.model === SYNTHETIC_ASSISTANT_MODEL;
+            if (!message.error || synthetic) turnUsage?.add(message.message);
+            // The CLI's own notices come as assistant messages from the '<synthetic>'
+            // model. They are never model text: not condensed text, not a wrap-up.
+            if (synthetic) continue;
+            const content = (message as any).message.content;
+            out += Array.isArray(content)
+              ? content.filter((c: any) => c.type === 'text').map((c: any) => c.text).join('\n')
+              : typeof content === 'string' ? content : '';
+          }
+          if (message.type === 'result') {
+            turnUsage?.finish(message.usage, !message.is_error && message.subtype === 'success');
+            // Assistant text can be an API error or a partial answer. Only the
+            // terminal result makes it a usable compression/wrap-up response.
+            if (message.is_error || message.subtype !== 'success') {
+              const details = message.subtype === 'success' ? message.result : message.errors.join('\n');
+              throw new Error(`Claude standalone prompt failed (${message.subtype}): ${details}`);
+            }
+            completed = true;
+          }
         }
+      } catch (error) {
+        if (!stoppedByBudget) throw error;
       }
-      return out || null;
+      if (stoppedByBudget) {
+        logger.warn('SDK', 'Stopped Claude condense stream after exceeding output budget', {
+          sessionId: context.sessionDbId,
+          budget: stoppedByBudget,
+          thinkingTokens,
+          replyChars,
+          ...(maxThinkingTokens !== undefined ? { maxThinkingTokens } : {}),
+          ...(maxReplyChars !== undefined ? { maxReplyChars } : {}),
+        });
+        return { text: '', stopReason: 'max_tokens' };
+      }
+      if (!completed) throw new Error('Claude standalone prompt ended without a result');
+      return out ? { text: out, stopReason: 'end_turn' } : null;
     } finally {
+      turnUsage?.finish();
       for (const source of signals) source.removeEventListener('abort', abort);
     }
+  }
+
+  /**
+   * The output-token cap a field-compression request is sized by, so the
+   * condense prompt never asks for more than the cap can carry (#6503). The
+   * HTTP providers also send this value as the request's max_tokens; the
+   * Agent SDK exposes no per-request output cap (its Options carry maxTurns,
+   * maxThinkingTokens and maxBudgetUsd only), so on this path the sized ask
+   * is the control the setting gets — the call site previously passed no cap
+   * at all, and condense replies averaged ~3x their target.
+   */
+  private fieldCompressionMaxOutputTokens(): number {
+    return resolveObserverMaxOutputTokens();
   }
 
   private async compressField(
@@ -968,7 +1535,14 @@ export class ClaudeProvider {
     claudePath: string,
     signal: AbortSignal,
   ): Promise<CompressedField | null> {
-    // The CLI reports no finish reason, so a reply it returns counts as whole.
+    if (!isObserverCaptureEnabled(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH))) {
+      return null;
+    }
+    const fixedBudget = session.fixedPaidSendBudget;
+    if (fixedBudget) {
+      if (!fixedBudget.hasRemainingPaidSend()) return null;
+      fixedBudget.recordPaidSend();
+    }
     const condensed = await this.runStandaloneObserverPrompt(
       buildFieldCompressionPrompt(text, budgetChars),
       {
@@ -976,11 +1550,21 @@ export class ClaudeProvider {
         contentSessionId: session.contentSessionId,
         project: session.project,
         signals: [signal, session.abortController.signal],
+        thinkingStripped: session.observerThinkingStripped,
+        standIn: session.claudeAuthOverride ?? undefined,
+        sessionConfigDir: sessionObserverConfigDir(session),
+        includePartialMessages: true,
+        recordFieldCompressionUsage: true,
+        streamBudgets: {
+          maxThinkingTokens: resolveFieldCondenseMaxThinkingTokens(),
+          maxReplyChars: resolveFieldCondenseMaxReplyChars(),
+        },
       },
       modelId,
       claudePath,
     );
-    return condensed ? { text: condensed, truncated: false } : null;
+    if (!condensed) return null;
+    return { text: condensed.text, truncated: condensed.stopReason === 'max_tokens' };
   }
 
   /** Format a stored summary through the same hardened Claude SDK path as summaries. */
@@ -988,14 +1572,15 @@ export class ClaudeProvider {
     input: TelegramWrapupFormatterInput,
     activeModelId?: string,
   ): Promise<string> {
-    const claudePath = findClaudeExecutable('SDK');
+    const claudePath = await findClaudeExecutable('SDK');
     const modelId = activeModelId ?? this.getSummaryModelId();
-    const text = await this.runStandaloneObserverPrompt(
+    const reply = await this.runStandaloneObserverPrompt(
       buildTelegramWrapupPrompt(input.summaryText),
       input,
       modelId,
       claudePath,
     );
+    const text = reply?.text;
     if (!text?.trim()) {
       const error = new Error('Claude returned no text for the Telegram wrap-up');
       logger.error('TELEGRAM', error.message, { sessionId: input.sessionDbId, model: modelId }, error);
@@ -1007,12 +1592,23 @@ export class ClaudeProvider {
   private async *createMessageGenerator(
     session: ActiveSession,
     cwdTracker: { lastCwd: string | undefined },
-    activeResponseContext: { current: ReturnType<typeof snapshotResponseContext> },
+    activeResponseContext: ClaudeTurn,
     worker?: WorkerRef,
     compressField?: FieldCompressor,
     pacer: ObserverResponsePacer = new ObserverResponsePacer(),
   ): AsyncIterableIterator<SDKUserMessage> {
     const mode = ModeManager.getInstance().getActiveMode();
+    const stopIfCaptureDisabled = async (): Promise<boolean> => {
+      if (isObserverCaptureEnabled(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH))) return false;
+      const discarded = session.transientMessageSource
+        ? session.transientMessageSource.dropRemaining()
+        : await this.sessionManager.clearPendingForSession(session.sessionDbId);
+      logger.info('SESSION', 'Observer capture disabled before provider send; discarding buffered work', {
+        sessionId: session.sessionDbId,
+        discarded,
+      });
+      return true;
+    };
 
     // Prompt 0 means no user_prompts row was ever written for this session
     // (a transcript-ingested turn with no anchor). Treat it, like the genuine
@@ -1033,19 +1629,27 @@ export class ClaudeProvider {
     // abort does not reset them) BEFORE the init prompt goes out. The iterator
     // resets them too, but only once the init reply has been awaited — and that
     // reply would otherwise confirm the stale claim unanswered (#4066).
-    await this.sessionManager.resetProcessingToPending(session.sessionDbId);
+    await this.resetProcessingFor(session);
+    // A provider switch can arrive with a spent batch at the head. Park it
+    // before claiming or condensing anything, leaving new inputs sendable.
+    if (!session.fixedPaidSendBudget) this.sessionManager.parkBatchOnSpentPaidSendBudget?.(session);
 
     // Brief the generation with the same session-start context a new Claude Code
     // session gets, so a conversation that starts partway through continues from
     // the memory rather than from nothing (#3800).
     const priorContext = await loadSessionStartContext(session, cwdTracker.lastCwd);
-    const initPrompt = isInitPrompt
-      ? buildInitPrompt(session.project, session.contentSessionId, session.userPrompt, mode, priorContext)
-      : buildContinuationPrompt(session.userPrompt, session.lastPromptNumber, session.contentSessionId, mode, priorContext);
+    const buildFramingPrompt = (includeObserverInstructions: boolean): string => isInitPrompt
+      ? buildInitPrompt(session.project, session.contentSessionId, session.userPrompt, mode, priorContext, includeObserverInstructions)
+      : buildContinuationPrompt(session.userPrompt, session.lastPromptNumber, session.contentSessionId, mode, priorContext, includeObserverInstructions);
+    // The observer instructions already go out as the SDK system prompt
+    // (#7041), so the turn the SDK receives leaves them out. The proxy history
+    // keeps the full framing prompt: it stands in for the whole conversation
+    // the SDK holds, system prompt included, when the budget is checked.
+    const initPrompt = buildFramingPrompt(false);
     activeResponseContext.current = snapshotResponseContext(session);
 
     // This SDK process never resumes, so the proxy history starts over with it.
-    openObserverGeneration(session, initPrompt);
+    openObserverGeneration(session, buildFramingPrompt(true));
 
     // By default the init prompt is not a turn of its own: it goes out in the
     // same message as the first observation or summary prompt.
@@ -1058,8 +1662,31 @@ export class ClaudeProvider {
       return combined;
     };
 
+    const beginBatchSend = (): boolean => {
+      const budget = paidSendBudgetForClaimedBatch(session);
+      if (!budget) return true;
+      if (!budget.hasRemainingPaidSend()) {
+        if (!session.fixedPaidSendBudget) {
+          session.abortReason = `transport:${PAID_SEND_BUDGET_EXHAUSTED_CODE}`;
+          session.abortController.abort();
+        }
+        return false;
+      }
+      // Recovery counts at dispatch. Live turns wait for the outcome so a
+      // known pre-inference refusal (e.g. thinking rejected) is still free.
+      if (session.fixedPaidSendBudget) budget.recordPaidSend();
+      else activeResponseContext.liveSend = budget;
+      return true;
+    };
+
     let answeredBeforeSend: number;
     if (observeBarePrompt) {
+      if (await stopIfCaptureDisabled()) return;
+      const fixedInitBudget = session.fixedPaidSendBudget;
+      if (fixedInitBudget) {
+        if (!fixedInitBudget.hasRemainingPaidSend()) return;
+        fixedInitBudget.recordPaidSend();
+      }
       session.lastPromptSentAt = Date.now();
       session.lastGeneratorSource = 'init';
       answeredBeforeSend = pacer.mark();
@@ -1073,13 +1700,16 @@ export class ClaudeProvider {
         parent_tool_use_id: null,
         isSynthetic: true
       };
-      if (!(await this.awaitObserverAnswer(session, pacer, answeredBeforeSend))) return;
+      if (!(await this.awaitObserverAnswer(session, pacer, answeredBeforeSend, activeResponseContext))) return;
     }
 
     // Each pass waits for the previous prompt's answer at the bottom of the loop,
     // BEFORE the iterator is pulled again, so nothing is claimed while a prompt
     // is still unanswered (#4066).
-    for await (const message of this.sessionManager.getMessageIterator(session.sessionDbId)) {
+    const messageIterator = session.transientMessageSource
+      ? session.transientMessageSource.getMessageIterator()
+      : this.sessionManager.getMessageIterator(session.sessionDbId);
+    for await (const message of messageIterator) {
       session.pendingAgentId = message.agentId ?? null;
       session.pendingAgentType = message.agentType ?? null;
 
@@ -1088,6 +1718,7 @@ export class ClaudeProvider {
       }
 
       if (message.type === 'observation') {
+        if (await stopIfCaptureDisabled()) return;
         // Retire a full generation BEFORE yielding. The SDK holds the real
         // conversation server-side, but conversationHistory tracks every prompt
         // fed into it, so its size is the proxy for how close that conversation
@@ -1121,19 +1752,29 @@ export class ClaudeProvider {
               fieldMaxChars,
               resolveFieldOptimizeTimeoutMs,
               session.observerContextWindowTokens,
+              () => this.fieldCompressionMaxOutputTokens(),
+              resolveFieldCondenseEnabled,
             )
           : { toolInput: message.tool_input, toolOutput: message.tool_response };
+
+        // Field compression is itself a provider request. If capture was
+        // disabled while it was in flight, do not follow it with the paid
+        // observation request.
+        if (await stopIfCaptureDisabled()) return;
 
         const obsPrompt = buildObservationPrompt({
           id: 0, // Not used in prompt
           tool_name: message.tool_name!,
           tool_input: JSON.stringify(optimized.toolInput),
           tool_output: JSON.stringify(optimized.toolOutput),
-          created_at_epoch: Date.now(),
+          created_at_epoch: session.isTransientRecovery ? message._originalTimestamp : Date.now(),
           cwd: message.cwd
         }, fieldMaxChars, takeObserverSchemaReminder(session));
+        const batchPrompt = this.withQueuedObservations(session, message, obsPrompt, fieldMaxChars);
 
-        session.conversationHistory.push({ role: 'user', content: obsPrompt });
+        if (!beginBatchSend()) return;
+
+        session.conversationHistory.push({ role: 'user', content: batchPrompt });
 
         session.lastPromptSentAt = Date.now();
         session.lastGeneratorSource = 'ingest';
@@ -1142,14 +1783,15 @@ export class ClaudeProvider {
           type: 'user',
           message: {
             role: 'user',
-            content: withPendingInitPrompt(obsPrompt)
+            content: withPendingInitPrompt(batchPrompt)
           },
           session_id: session.contentSessionId,
           parent_tool_use_id: null,
           isSynthetic: true
         };
-        if (!(await this.awaitObserverAnswer(session, pacer, answeredBeforeSend))) return;
+        if (!(await this.awaitObserverAnswer(session, pacer, answeredBeforeSend, activeResponseContext))) return;
       } else if (message.type === 'summarize') {
+        if (await stopIfCaptureDisabled()) return;
         const summaryPrompt = buildSummaryPrompt({
           id: session.sessionDbId,
           memory_session_id: session.memorySessionId,
@@ -1161,6 +1803,8 @@ export class ClaudeProvider {
           ...snapshotResponseContext(session),
           promptNumber: message.prompt_number ?? session.lastPromptNumber,
         };
+
+        if (!beginBatchSend()) return;
 
         session.conversationHistory.push({ role: 'user', content: summaryPrompt });
 
@@ -1177,9 +1821,45 @@ export class ClaudeProvider {
           parent_tool_use_id: null,
           isSynthetic: true
         };
-        if (!(await this.awaitObserverAnswer(session, pacer, answeredBeforeSend))) return;
+        if (!(await this.awaitObserverAnswer(session, pacer, answeredBeforeSend, activeResponseContext))) return;
       }
     }
+  }
+
+  /**
+   * One prompt per queued event let a busy session's backlog grow faster than
+   * its single observer could drain it. Claim the queued observations already
+   * at the FIFO head that share this one's prompt number, agent and cwd into
+   * the same prompt, within a count and character budget, without waiting for
+   * more (the CodexProvider pattern). The claimed ids ride on the session, so
+   * the normal confirm/reset covers the whole batch. A field too large for the
+   * cap needs its own condensing pass, so it ends the batch.
+   */
+  private withQueuedObservations(
+    session: ActiveSession,
+    first: PendingMessageWithId,
+    firstPrompt: string,
+    fieldMaxChars: number,
+  ): string {
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    return extendObservationPrompt(first, {
+      count: boundedInteger(settings.CLAUDE_MEM_CLAUDE_OBSERVATION_BATCH_SIZE, 1, 32),
+      firstPrompt,
+      claim: accepts => session.transientMessageSource
+        ? session.transientMessageSource.claimNextObservation(accepts)
+        : this.sessionManager.claimNextObservation(session.sessionDbId, accepts),
+      render: candidate => buildObservationPrompt({
+        id: 0,
+        tool_name: candidate.tool_name!,
+        tool_input: JSON.stringify(candidate.tool_input),
+        tool_output: JSON.stringify(candidate.tool_response),
+        created_at_epoch: session.isTransientRecovery ? candidate._originalTimestamp : Date.now(),
+        cwd: candidate.cwd,
+      }, fieldMaxChars),
+      needsOwnPass: candidate => [candidate.tool_input, candidate.tool_response].some(field =>
+        (JSON.stringify(field, null, 2) ?? '').length > fieldMaxChars),
+      fits: (addition, combined) => combined.length + 2 + addition.length <= 2 * fieldMaxChars,
+    });
   }
 
   /**
@@ -1197,6 +1877,7 @@ export class ClaudeProvider {
     session: ActiveSession,
     pacer: ObserverResponsePacer,
     answeredBeforeSend: number,
+    turn: ClaudeTurn,
   ): Promise<boolean> {
     const stallMs = this.responseStallMs();
     const outcome = await pacer.waitForAnswer(answeredBeforeSend, session.abortController.signal, stallMs);
@@ -1211,15 +1892,13 @@ export class ClaudeProvider {
       // loop, and killing the stream first means no late frame can be processed
       // between the release and the abort.
       session.abortReason = 'transport:response_stall';
-      // The unanswered prompt may have been billed: it counts against the
-      // batch's paid-send budget, read before the reset forgets the claims.
-      paidSendBudgetForClaimedBatch(session)?.recordPaidSend();
+      settleLiveSend(turn);
       try {
         session.abortController.abort();
       } catch {
         // best-effort
       }
-      await this.sessionManager.resetProcessingToPending(session.sessionDbId);
+      await this.resetProcessingFor(session);
     }
     return false;
   }
